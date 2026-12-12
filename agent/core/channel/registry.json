@@ -1,0 +1,8 @@
+{
+    "feishu": {
+        "domain": "feishu",
+        "require_mention": true
+    },
+    "qq": {},
+    "wechat": {}
+}
