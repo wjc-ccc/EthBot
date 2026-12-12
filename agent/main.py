@@ -146,7 +146,7 @@ def _run_cli(runtime: AgentRuntime) -> None:
 
 def _parse_args() -> tuple[argparse.Namespace, RuntimeConfig]:
     """显式命令行开关优先，其次读配置文件，未指定的值用 RuntimeConfig 默认值。"""
-    parser = argparse.ArgumentParser(description="DemoCursor Agent 后端")
+    parser = argparse.ArgumentParser(description="EthBot 后端")
     parser.add_argument("--config", type=Path, help="RuntimeConfig JSON 文件；密钥仍从 env 加载")
     parser.add_argument("--cli", action="store_true", help="终端对话模式（默认 HTTP 模式）")
     parser.add_argument("--port", type=int, default=8000, help="HTTP 模式监听端口")

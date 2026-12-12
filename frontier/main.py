@@ -29,7 +29,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="DemoCursor Agent 前端")
+    parser = argparse.ArgumentParser(description="EthBot 前端")
     parser.add_argument("--port", type=int, default=5173, help="监听端口")
     parser.add_argument("--no-open", action="store_true", help="不自动打开浏览器")
     args = parser.parse_args()
