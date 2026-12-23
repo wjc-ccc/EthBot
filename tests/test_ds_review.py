@@ -42,3 +42,26 @@ def test_invalid_review_cannot_pass(monkeypatch, result, reason):
 def test_missing_input_cannot_pass(diff, key):
     with pytest.raises(ValueError):
         ds_review.review(diff, key)
+
+
+def test_attributes_cannot_hide_source(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    git = ds_review.subprocess.check_call
+    git(["git", "init", "-q"])
+    git(["git", "config", "user.name", "test"])
+    git(["git", "config", "user.email", "test@example.org"])
+    git(["git", "commit", "--allow-empty", "-qm", "base"])
+    (tmp_path / ".gitattributes").write_text("*.py -diff\n")
+    (tmp_path / "code.py").write_text("hidden = True\n")
+    git(["git", "add", "."])
+    git(["git", "commit", "-qm", "change"])
+    monkeypatch.setattr(ds_review, "review", lambda diff, key: [] if "+hidden = True" in diff else ["missing"])
+    assert ds_review.main("HEAD~1", "HEAD") == 0
+
+
+@pytest.mark.parametrize("patch", [b"data\x00", b"new file mode 160000\n", b"index a..b 160000\n"])
+def test_unreviewable_changes_fail(monkeypatch, patch):
+    monkeypatch.setattr(ds_review.subprocess, "check_output", lambda args: patch)
+    monkeypatch.setattr(ds_review, "review", lambda diff, key: [])
+    with pytest.raises(ValueError):
+        ds_review.main("base", "head")

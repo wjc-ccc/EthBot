@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 from urllib.request import Request, urlopen
@@ -46,8 +47,11 @@ def review(diff, key):
 
 def main(base, head):
     diff = subprocess.check_output(
-        ["git", "diff", "--no-ext-diff", "--no-textconv", f"{base}...{head}", "--"]
-    ).decode("utf-8", errors="replace")
+        ["git", "diff", "--text", "--no-ext-diff", "--no-textconv", "--submodule=short",
+         f"{base}...{head}", "--"]
+    ).decode("utf-8")
+    if "\x00" in diff or re.search(r"^(?:index \S+|\w+ (?:file )?mode) 160000$", diff, re.M):
+        raise ValueError("Binary or submodule changes require separate review")
     findings = review(diff, os.getenv("DEEPSEEK_API_KEY"))
     print(f"DeepSeek review {head}: {len(findings)} blocking findings")
     for finding in findings:
