@@ -16,8 +16,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
       - run: python -m pip install -r requirements-dev.txt
@@ -31,8 +31,8 @@ jobs:
       run:
         working-directory: frontier
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: '24'
       - run: npm ci
@@ -46,14 +46,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
-      - run: python -I scripts/ds_review.py "$BASE" "$HEAD"
+      - name: Extract reviewed script by immutable Git blob ID
+        run: git cat-file blob 048c9d054f728856454e14920fb900f2cdd354a2 > "$RUNNER_TEMP/ds_review.py"
+      - run: python -I "$RUNNER_TEMP/ds_review.py" "$BASE" "$HEAD"
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
