@@ -10,7 +10,7 @@
     logger = logging.getLogger(__name__)
 """
 import importlib.util
-import sys
+import sysconfig
 from pathlib import Path
 
 from .loggingTool import get_logger, setup_logging
@@ -18,20 +18,11 @@ from .loggingTool import get_logger, setup_logging
 
 def _load_stdlib_logging():
     """从标准库路径直接加载 logging，避免与当前包名冲突。"""
-    candidates = [
-        Path(sys.base_prefix) / "Lib" / "logging" / "__init__.py",
-        Path(sys.base_prefix) / "lib" / "logging" / "__init__.py",
-    ]
-    for path in candidates:
-        if not path.exists():
-            continue
-        spec = importlib.util.spec_from_file_location("_stdlib_logging", path)
-        if spec is None or spec.loader is None:
-            continue
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
-    raise ImportError("无法定位标准库 logging 模块")
+    path = Path(sysconfig.get_path("stdlib")) / "logging" / "__init__.py"
+    spec = importlib.util.spec_from_file_location("_stdlib_logging", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 _stdlib_logging = _load_stdlib_logging()

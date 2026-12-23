@@ -18,6 +18,7 @@ def review(diff, key):
     if not diff or len(diff) > 120_000:
         raise ValueError("Empty diff or over 120000 characters. Check or split the PR.")
     body = {
+        # Verified via GET /models and live chat completions on 2026-12-23.
         "model": "deepseek-flash",
         "messages": [
             {"role": "system", "content": PROMPT},

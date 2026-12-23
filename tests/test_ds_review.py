@@ -8,6 +8,7 @@ from scripts import ds_review
 
 def respond(monkeypatch, result, reason="stop"):
     def send(request, timeout):
+        assert json.loads(request.data)["model"] == "deepseek-flash"
         assert json.loads(request.data)["messages"][-1]["content"] == "patch"
         choice = {"finish_reason": reason, "message": {"content": json.dumps(result)}}
         return io.BytesIO(json.dumps({"choices": [choice]}).encode())
