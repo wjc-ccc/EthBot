@@ -54,7 +54,7 @@ jobs:
         with:
           python-version: '3.11'
       - name: Extract reviewed script by immutable Git blob ID
-        run: git cat-file blob e01032cca7c43f79d3ffc8ca38c156e3a6eb485b > "$RUNNER_TEMP/ds_review.py"
+        run: git cat-file blob bb16bda2517e1e9f1f1a143ac99a85d7d1fd8c33 > "$RUNNER_TEMP/ds_review.py"
       - run: python -I "$RUNNER_TEMP/ds_review.py" "$BASE" "$HEAD"
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
