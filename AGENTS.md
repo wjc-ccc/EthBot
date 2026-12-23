@@ -9,6 +9,13 @@
 # 维护说明
 
 - 在 GitHub 的 main 分支规则中要求通过 PR 合并，并将以上三个检查列为必需。个人仓库由所有者手动合并。
-- 仓库 Actions Secret DEEPSEEK_API_KEY 供独立审查使用。审查会把 PR 的完整文本差异发给 DeepSeek，禁止提交凭证或私密数据。超过 120000 字符请拆分 PR。来自 fork 的 PR 无法读取密钥，由维护者检查后转到可信分支重新开 PR。
+- 仓库 Actions Secret DEEPSEEK_API_KEY 供独立审查使用。审查会把 PR 的完整文本差异发给 DeepSeek，禁止提交凭证或私密数据。超过 120000 字符请拆分 PR。
 - 合并到 main 后 Deploy EthBot 向 Actions Secret DEPLOY_WEBHOOK_URL 发送空体 HTTPS POST，要求返回 2xx。缺少配置或请求失败会标红，可在配置完成后重跑部署作业。成功仅表示 webhook 已接受请求。
 - CI 通过 Git blob ID 固定审查脚本。修改脚本时，人工核对脚本和工作流后，用 git rev-parse HEAD:scripts/ds_review.py 取得新 ID 并更新 ci.yml。仅允许可信人员向本仓库推送分支，外部贡献请使用 fork。
+
+## 外部贡献的审批边界
+
+本个人仓库仅所有者有写权限。GitHub Actions 的 fork 审批策略已设为 all_external_contributors，所有外部贡献都需维护者批准才能运行。保持此设置。工作流本身随 PR 变化，必需检查的名称不能证明工作流内容可信。
+
+- 不批准 fork 的工作流运行，不直接合并 fork PR。维护者先核对完整差异，特别是 .github/workflows/、审查脚本及固定 ID，再把确认过的改动转入本仓库分支重新开 PR。fork 无法读取审查密钥。
+- 所有者在推送 AI 生成的工作流变更前，必须核对变更是否会跳过检查或泄露密钥。授权新协作者前重新评估此信任边界。
