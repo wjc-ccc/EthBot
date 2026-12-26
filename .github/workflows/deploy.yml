@@ -1,25 +1,186 @@
 name: Deploy EthBot
-on:
-  pull_request:
-    types: [closed]
-    branches: [main]
 
-permissions: {}
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-ethbot-prod
+  cancel-in-progress: false
 
 jobs:
-  deploy:
-    if: github.event.pull_request.merged == true
+  backend:
+    name: Backend Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 15
     steps:
-      - name: Trigger deployment
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements-dev.txt
+      - name: Run pytest
+        run: python -m pytest -q
+
+  frontend:
+    name: Frontend Tests & Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontier
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: frontier/package-lock.json
+      - name: Install npm dependencies
+        run: npm ci
+      - name: Run vitest
+        run: npm test
+      - name: Build production bundle
+        run: npm run build
+      - name: Upload dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontier-dist
+          path: frontier/dist
+          retention-days: 1
+
+  deploy:
+    name: Deploy to Production
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: Download built frontend
+        uses: actions/download-artifact@v4
+        with:
+          name: frontier-dist
+          path: _frontier_dist
+
+      - name: Configure SSH
         env:
-          URL: ${{ secrets.DEPLOY_WEBHOOK_URL }}
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
         run: |
-          if [[ -z "$URL" ]]; then
-            echo "::error::Set DEPLOY_WEBHOOK_URL in Actions secrets"
+          set -euo pipefail
+          if [[ -z "$SSH_HOST" || -z "$SSH_PRIVATE_KEY" ]]; then
+            echo "::error::Missing required Actions secrets: SSH_HOST and SSH_PRIVATE_KEY"
             exit 1
           fi
-          status=$(curl --silent --proto '=https' --max-time 60 --data '' \
-            --output /dev/null --write-out '%{http_code}' -- "$URL")
-          [[ "$status" == 2?? ]] || { echo "Webhook returned HTTP $status"; exit 1; }
+          PORT="${SSH_PORT:-22}"
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "$PORT" -H "$SSH_HOST" >> ~/.ssh/known_hosts
+          test -s ~/.ssh/known_hosts
+
+      - name: Sync backend & frontend to server
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+        run: |
+          set -euo pipefail
+          USER="${SSH_USER:-root}"
+          PORT="${SSH_PORT:-22}"
+          SSH_OPTS="ssh -i ~/.ssh/deploy_key -p $PORT -o BatchMode=yes"
+          TARGET="${USER}@${SSH_HOST}:/opt/ethbot"
+
+          $SSH_OPTS "${USER}@${SSH_HOST}" "mkdir -p /opt/ethbot/frontier/dist"
+
+          # 同步后端代码，严格保留服务器上的 .env、data/ 与 .venv/
+          rsync -az --delete \
+            -e "$SSH_OPTS" \
+            --exclude='.env' \
+            --exclude='data/' \
+            --exclude='.venv/' \
+            --exclude='.git/' \
+            --exclude='.github/' \
+            --exclude='.idea/' \
+            --exclude='frontier/' \
+            --exclude='_frontier_dist/' \
+            --exclude='frontend/' \
+            --exclude='tests/' \
+            --exclude='docs/' \
+            --exclude='interview_prep/' \
+            --exclude='output/' \
+            --exclude='__pycache__/' \
+            --exclude='*.pyc' \
+            ./ "$TARGET/"
+
+          # 同步 CI 打包好的静态前端（仅 ~0.3 MB）
+          rsync -az --delete \
+            -e "$SSH_OPTS" \
+            _frontier_dist/ "$TARGET/frontier/dist/"
+
+      - name: Update dependencies, restart service & health check
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+        run: |
+          set -euo pipefail
+          USER="${SSH_USER:-root}"
+          PORT="${SSH_PORT:-22}"
+          ssh -i ~/.ssh/deploy_key -p "$PORT" -o BatchMode=yes "${USER}@${SSH_HOST}" bash -s <<'EOF'
+          set -euo pipefail
+          cd /opt/ethbot
+
+          if [[ ! -x .venv/bin/python ]]; then
+            python3 -m venv .venv
+          fi
+
+          REQ_HASH=$(sha256sum requirements.txt | awk '{print $1}')
+          OLD_HASH=$(cat .venv/.requirements.sha256 2>/dev/null || true)
+          if [[ "$REQ_HASH" != "$OLD_HASH" ]]; then
+            echo "[deploy] requirements.txt changed, updating .venv..."
+            .venv/bin/pip install --no-cache-dir -r requirements.txt
+            echo "$REQ_HASH" > .venv/.requirements.sha256
+          else
+            echo "[deploy] requirements.txt unchanged, skipping pip install"
+          fi
+
+          if [[ ! -f /etc/systemd/system/ethbot.service ]] || ! cmp -s deploy/ethbot.service /etc/systemd/system/ethbot.service; then
+            echo "[deploy] installing/updating ethbot.service..."
+            cp deploy/ethbot.service /etc/systemd/system/ethbot.service
+            systemctl daemon-reload
+            systemctl enable ethbot
+          fi
+
+          systemctl restart ethbot
+
+          # 等待服务就绪（启用飞书 SDK 时首次 import 可能需要 30-60s）
+          for i in $(seq 1 45); do
+            if ! systemctl is-active --quiet ethbot; then
+              echo "::error::ethbot service exited unexpectedly"
+              journalctl -u ethbot -n 50 --no-pager
+              exit 1
+            fi
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/api/status || true)
+            if [[ "$code" == "200" || "$code" == "401" ]]; then
+              echo "[deploy] ethbot is healthy (HTTP $code)"
+              exit 0
+            fi
+            sleep 2
+          done
+
+          echo "::error::ethbot health check timed out after 90s"
+          journalctl -u ethbot -n 50 --no-pager
+          exit 1
+          EOF

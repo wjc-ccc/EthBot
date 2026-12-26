@@ -40,10 +40,32 @@ def test_invalid_review_cannot_pass(monkeypatch, result, reason):
         ds_review.review("patch", "key")
 
 
-@pytest.mark.parametrize("diff, key", [("", "key"), pytest.param("x" * 120001, "key", id="oversize"), ("patch", "")])
+@pytest.mark.parametrize("diff, key", [("", "key"), ("patch", "")])
 def test_missing_input_cannot_pass(diff, key):
     with pytest.raises(ValueError):
         ds_review.review(diff, key)
+
+
+def test_large_diff_reviews_in_chunks(monkeypatch):
+    seen = []
+
+    def send(request, timeout):
+        content = json.loads(request.data)["messages"][-1]["content"]
+        lines = content.splitlines()
+        assert lines[0].startswith("BEGIN ") and lines[-1] == "END " + lines[0][6:]
+        body = "\n".join(lines[1:-1])
+        assert len(body) <= ds_review.CHUNK_LIMIT
+        idx = len(seen)
+        seen.append(body)
+        choice = {"finish_reason": "stop", "message": {"content": json.dumps({"findings": [f"f.py:{idx + 1} issue"]})}}
+        return io.BytesIO(json.dumps({"choices": [choice]}).encode())
+
+    monkeypatch.setattr(ds_review, "urlopen", send)
+    large_diff = ("+line of code\n" * 10_000)  # 140,000 chars > 120,000
+    assert len(large_diff) > 120_000
+    findings = ds_review.review(large_diff, "key")
+    assert len(seen) == 2
+    assert findings == ["f.py:1 issue", "f.py:2 issue"]
 
 
 def test_attributes_cannot_hide_source(tmp_path, monkeypatch):

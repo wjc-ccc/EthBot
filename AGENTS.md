@@ -9,8 +9,8 @@
 # 维护说明
 
 - 在 GitHub 的 main 分支规则中要求通过 PR 合并，并将以上三个检查列为必需。个人仓库由所有者手动合并。
-- 仓库 Actions Secret DEEPSEEK_API_KEY 供独立审查使用。审查会把 PR 的完整文本差异发给 DeepSeek，禁止提交凭证或私密数据。超过 120000 字符请拆分 PR。
-- 合并到 main 后 Deploy EthBot 向 Actions Secret DEPLOY_WEBHOOK_URL 发送空体 HTTPS POST，要求返回 2xx。缺少配置或请求失败会标红，可在配置完成后重跑部署作业。成功仅表示 webhook 已接受请求。
+- 仓库 Actions Secret DEEPSEEK_API_KEY 供独立审查使用。审查会把 PR 的完整文本差异发给 DeepSeek（超长差异会自动按块分段审查），禁止提交凭证或私密数据。
+- 合并到 main 后 Deploy EthBot 先跑前后端测试与前端构建，再通过 Actions Secret SSH_HOST、SSH_PRIVATE_KEY（可选 SSH_USER、SSH_PORT）将后端代码与编译产物同步到 /opt/ethbot 并重启 ethbot.service，保留服务器本地 .env 与 data/。
 - CI 通过 Git blob ID 固定审查脚本。修改脚本时，人工核对脚本和工作流后，用 git rev-parse HEAD:scripts/ds_review.py 取得新 ID 并更新 ci.yml。仅允许可信人员向本仓库推送分支，外部贡献请使用 fork。
 
 ## 外部贡献的审批边界

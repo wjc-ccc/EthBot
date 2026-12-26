@@ -1,0 +1,21 @@
+[Unit]
+Description=EthBot Personal Agent Backend
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/ethbot
+ExecStart=/opt/ethbot/.venv/bin/python /opt/ethbot/main.py --port 8000
+Environment=PYTHONUNBUFFERED=1
+
+# 匹配 runtime.py 与 memory.stop(timeout=30) 的优雅退出流程
+KillSignal=SIGINT
+TimeoutStopSec=45
+
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
