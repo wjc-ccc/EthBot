@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
+from agent.types.action.permission import PermissionConfig
 from agent.types.channel import ChannelConfig
 from agent.types.gateway import GatewayConfig
 
@@ -16,6 +17,7 @@ class RuntimeConfig:
     system_prompt_path: Path | None = None
     gateway_config: GatewayConfig | None = None
     channel_config: ChannelConfig | None = None
+    permissions: PermissionConfig | None = None
 
     @classmethod
     def from_dict(cls, values):
@@ -28,7 +30,11 @@ class RuntimeConfig:
             positive_int("workers", self.workers)
         if not isinstance(self.use_memory, bool):
             raise ValueError("use_memory 必须为 bool")
-        for name, expected in (("gateway_config", GatewayConfig), ("channel_config", ChannelConfig)):
+        for name, expected in (
+            ("gateway_config", GatewayConfig),
+            ("channel_config", ChannelConfig),
+            ("permissions", PermissionConfig),
+        ):
             value = getattr(self, name)
             if value is not None and not isinstance(value, expected):
                 raise ValueError(f"{name} 必须为 {expected.__name__}")

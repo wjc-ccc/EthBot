@@ -8,13 +8,21 @@ import logging
 
 from jsonschema import Draft202012Validator
 
+from agent.types.action.permission import PermissionDecision
 from agent.types.tools import ToolCallResult, ToolSnapshot
+from .permission import PermissionManager
 from .policy import check_request
 from .trace import ActionTrace
 
 
+def _block_error(decision: PermissionDecision) -> str:
+    """将权限拦截结论转为回注模型的错误文本。"""
+    prefix = "approval_required" if decision.behavior == "ask" else "permission_denied"
+    return f"{prefix}: {decision.reason}" if decision.reason else prefix
+
+
 class TurnTools:
-    def __init__(self, entries, invocation, *, trace, database, pool, schemas):
+    def __init__(self, entries, invocation, *, trace, database, pool, schemas, permissions=None):
         self.snapshot = ToolSnapshot(schemas)
         self._tools = entries
         self._context = replace(invocation, read_versions={})
@@ -23,6 +31,7 @@ class TurnTools:
         for schema in schemas:
             function = schema["function"]
             self._validators[function["name"]] = Draft202012Validator(function["parameters"])
+        self._permissions = permissions if permissions is not None else PermissionManager()
         self._calls = Counter()
         self._pending_cards = set()
         self._writes = set()
@@ -38,6 +47,9 @@ class TurnTools:
             return trace.finish(ToolCallResult(ok=False, error=f"工具不存在: {name}"), "blocked")
         try:
             policy = check_request(request, tool, self._validators[name], self._context, self._calls[name])
+            decision = self._permissions.evaluate(request, policy, self._context)
+            if decision.behavior != "allow":
+                return trace.finish(ToolCallResult(ok=False, error=_block_error(decision)), "blocked")
             write = policy.effect == "write" and not policy.deferred_commit
             if write:
                 self._reserve(request, trace.fact_id)

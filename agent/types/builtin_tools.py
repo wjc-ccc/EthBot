@@ -2,24 +2,37 @@
 from agent.types.action.policy import ToolPolicy
 from agent.types.tools import ActionContract
 
-def _read_policy(when: str, when_not: str, timeout: float) -> ToolPolicy:
+def _read_policy(when: str, when_not: str, timeout: float, *, target_fields: tuple[str, ...] = ()) -> ToolPolicy:
     return ToolPolicy(
         when_to_use=when,
         when_not_to_use=when_not,
         effect="read",
+        category="read",
         risk="low",
         max_calls_per_turn=64,
         timeout_s=timeout,
+        target_fields=target_fields,
     )
 
-def _write_policy(when: str, when_not: str, timeout: float) -> ToolPolicy:
+def _write_policy(
+    when: str,
+    when_not: str,
+    timeout: float,
+    *,
+    category: str = "edit",
+    requires_approval: bool = True,
+    target_fields: tuple[str, ...] = (),
+) -> ToolPolicy:
     return ToolPolicy(
         when_to_use=when,
         when_not_to_use=when_not,
         effect="write",
+        category=category,
         risk="medium",
         max_calls_per_turn=64,
         timeout_s=timeout,
+        requires_approval=requires_approval,
+        target_fields=target_fields,
     )
 
 class ReadFileToolPolicy:
@@ -28,6 +41,7 @@ class ReadFileToolPolicy:
             "需要查看文件的具体内容时使用",
             "不要用它列目录、按文件名搜索或按内容搜索",
             60,
+            target_fields=("file_path",),
         )
     action_contract = ActionContract(policy=_policy)
 
@@ -38,6 +52,9 @@ class WriteFileToolPolicy:
             "新建文件，或在完整读过之后整文件重写",
             "不要用它做局部替换，也不要在没读过已有文件时覆盖",
             60,
+            category="edit",
+            requires_approval=True,
+            target_fields=("file_path",),
         )
     action_contract = ActionContract(policy=_policy)
 
@@ -48,6 +65,9 @@ class EditFileToolPolicy:
             "已经完整读过文件，并且只改其中一段时使用",
             "不要用它新建文件，也不要在没读过或只读了部分视图时使用",
             60,
+            category="edit",
+            requires_approval=True,
+            target_fields=("file_path",),
         )
     action_contract = ActionContract(policy=_policy)
 
@@ -58,6 +78,7 @@ class GlobToolPolicy:
             "知道文件名或扩展名、要列出匹配路径时使用",
             "不要用它读取文件内容或按文本搜索",
             120,
+            target_fields=("path",),
         )
     action_contract = ActionContract(policy=_policy)
 
@@ -68,9 +89,12 @@ class BashToolPolicy:
             when_to_use="需要运行测试、安装依赖、git 或解释器时使用",
             when_not_to_use="不要用它读取、修改、按文件名查找或按内容搜索文件",
             effect="write",
+            category="shell",
             risk="medium",
             max_calls_per_turn=64,
             timeout_s=600,
+            requires_approval=True,
+            target_fields=("command",),
         )
     action_contract = ActionContract(policy=_policy)
 
@@ -81,28 +105,30 @@ class GrepToolPolicy:
             when_to_use="知道要找的文本或正则、但还不知道它在哪个文件里时使用",
             when_not_to_use="不要用它读取整个文件，也不要用它按文件名查找",
             effect="read",
+            category="read",
             risk="low",
             max_calls_per_turn=64,
             timeout_s=120,
+            target_fields=("path",),
         )
     action_contract = ActionContract(policy=_policy)
 
 
 class CalculatorToolPolicy:
     description = '计算数学表达式的值。支持 + - * / // % ** 、括号以及 abs/round/min/max/sqrt 函数。需要精确计算时务必调用本工具，不要口算。'
-    _policy = ToolPolicy(when_to_use=description, when_not_to_use="不用于产生业务写入")
+    _policy = ToolPolicy(when_to_use=description, when_not_to_use="不用于产生业务写入", target_fields=("expression",))
     action_contract = ActionContract(policy=_policy)
 
 
 class MemorySearchToolPolicy:
     description = '按关键词检索当前用户的记忆卡片、历史对话和原始资料。已知message/tool/card/document的ID时按主键精确查找，不依赖正文关键词。返回reference与read_offset；读取命中片段时原样传给memory_read的reference/offset，不拼接文件路径。'
-    _policy = ToolPolicy(when_to_use=description, when_not_to_use="不用于产生业务写入")
+    _policy = ToolPolicy(when_to_use=description, when_not_to_use="不用于产生业务写入", target_fields=("query",))
     action_contract = ActionContract(policy=_policy)
 
 
 class MemoryReadToolPolicy:
     description = '按 memory_search 返回的引用读取记忆卡片、对话原文、工具结果或已登记 Markdown；卡片证据中的 manual:版本号 可读取历史 MEMORY.md。已知ID可直接读取，不必先搜索；原样复制引用，不把数据库ID当文件路径。长内容使用offset翻页，或用query定位正文关键词；只能读取当前用户范围内的资料。'
-    _policy = ToolPolicy(when_to_use=description, when_not_to_use="不用于产生业务写入")
+    _policy = ToolPolicy(when_to_use=description, when_not_to_use="不用于产生业务写入", target_fields=("reference",))
     action_contract = ActionContract(policy=_policy)
 
 
@@ -110,10 +136,12 @@ class MemoryEditToolPolicy:
     description = '更正、删除当前用户已有的记忆卡片，或读取、替换、恢复当前用户的 MEMORY.md。不能新建卡片：用户陈述的新信息由后台自动提炼，无需调用本工具。仅询问已记录信息、比较历史值、请你回忆或总结时，只检索读取，不执行 card_update/card_delete。card_update/card_delete 先用 memory_search 找到卡片，card_id 与 expected_revision 取自命中结果；事实卡修改正文和关键词；经验卡修改结构化经验字段。卡片修改在本轮对话正常完成时一起落库；完成后才能确认已更正或删除。替换 MEMORY.md 时，先在同一轮调用 manual_get；manual_replace 必须同时提交 content、该次返回的 hash 作为 expected_hash，以及非空 reason。revision 只用于 manual_restore，不能代替 expected_hash。'
     _policy = ToolPolicy(when_to_use="用户明确更正已有记忆或个人手册",
             when_not_to_use="不用于创建事实卡或改变类别",
-            effect="write", risk="medium", permission="user")
+            effect="write", category="domain", risk="medium", permission="user",
+            target_fields=("operation",))
     _card = _policy.model_copy(update={"deferred_commit": True})
     _operations = {
-            "manual_get": ToolPolicy(when_to_use=description, when_not_to_use="不用于产生业务写入"),
+            "manual_get": ToolPolicy(when_to_use=description, when_not_to_use="不用于产生业务写入",
+                                     category="read", target_fields=("operation",)),
             "card_update": _card, "card_delete": _card,
             "manual_replace": _policy, "manual_restore": _policy,
         }
@@ -125,10 +153,12 @@ class ScheduleToolPolicy:
     _policy = ToolPolicy(
             when_to_use="用户要求定时提醒、周期执行某件事，或订阅新邮件提醒时使用",
             when_not_to_use="不用于立即执行的任务",
-            effect="write", risk="low", permission="user",
+            effect="write", category="domain", risk="low", permission="user",
+            target_fields=("action", "kind"),
         )
     _operations = {
-            "list": ToolPolicy(when_to_use="查看当前用户的定时任务和当前时间", when_not_to_use="不用于修改任务"),
+            "list": ToolPolicy(when_to_use="查看当前用户的定时任务和当前时间", when_not_to_use="不用于修改任务",
+                               category="read", target_fields=("action",)),
         }
     action_contract = ActionContract(policy=_policy, operations=_operations)
 
@@ -138,12 +168,13 @@ class BindMailboxToolPolicy:
     _policy = ToolPolicy(
             when_to_use="用户要绑定网易邮箱、提供邮箱授权码以接收新邮件提醒时使用",
             when_not_to_use="不用于读取或发送邮件",
-            effect="write", risk="low", permission="user",
+            effect="write", category="domain", risk="low", permission="user",
+            requires_approval=True, target_fields=("address",),
         )
     action_contract = ActionContract(policy=_policy)
 
 
 class UseSkillToolPolicy:
     description = '加载指定技能（Skill）的完整使用说明。当用户请求与 system prompt 中列出的某个技能匹配时，先调用本工具获取详细步骤，再按步骤执行。'
-    _policy = ToolPolicy(when_to_use=description, when_not_to_use="不用于产生业务写入")
+    _policy = ToolPolicy(when_to_use=description, when_not_to_use="不用于产生业务写入", target_fields=("skill_name",))
     action_contract = ActionContract(policy=_policy)
