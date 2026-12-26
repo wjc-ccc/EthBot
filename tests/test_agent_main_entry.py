@@ -58,3 +58,39 @@ def test_http_startup_passes_effective_switches_to_runtime(monkeypatch, switches
     (config, http_options), = captured
     assert config.use_memory == expected
     assert http_options == {"port": 9000, "enable_memory_debug": False}
+
+
+def test_main_permission_mode_cli_flag_overrides_config_default_mode(tmp_path, monkeypatch):
+    import json
+    from agent import main
+    from logging import loggingTool
+
+    path = tmp_path / "runtime.json"
+    path.write_text(
+        json.dumps(
+            {
+                "use_memory": False,
+                "permissions": {
+                    "default_mode": "plan",
+                    "allow": ["bash(pytest *)"],
+                    "deny": ["read_file(**/.env)"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    captured = []
+    monkeypatch.setattr(loggingTool, "setup_logging", lambda: None)
+    monkeypatch.setattr(main, "build_runtime", lambda config: config)
+    monkeypatch.setattr(main, "_run_cli", captured.append)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["main.py", "--cli", "--config", str(path), "--permission-mode", "acceptEdits"],
+    )
+    main.main()
+    config, = captured
+    assert config.permissions is not None
+    assert config.permissions.default_mode == "acceptEdits"
+    assert config.permissions.allow == ("bash(pytest *)",)
+    assert config.permissions.deny == ("read_file(**/.env)",)

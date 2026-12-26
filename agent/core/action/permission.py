@@ -2,17 +2,44 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import json
+import logging
 from pathlib import Path
 
 from agent.core.action.rules import PATH_TOOLS, BashMatcher, PathMatcher, TargetMatcher, parse_rule
 from agent.core.tools.local_support import cwd_for
 from agent.types.action.permission import (
+    ApprovalRequest,
+    ApprovalResponse,
+    PermissionApprover,
     PermissionConfig,
     PermissionDecision,
     PermissionMode,
     PermissionRuleItem,
+    RuleSource,
 )
 from agent.types.action.policy import ToolPolicy
+
+logger = logging.getLogger(__name__)
+
+
+def _load_permission_file(path: Path, *, required: bool) -> PermissionConfig | None:
+    """读取并校验声明式权限 JSON 文件；文件存在但损坏时立即抛错。"""
+    if not path.exists():
+        if required:
+            raise ValueError(f"权限配置文件不存在: {path}")
+        return None
+    try:
+        raw_text = path.read_text(encoding="utf-8-sig")
+        payload = json.loads(raw_text)
+    except (OSError, ValueError, TypeError) as exc:
+        raise ValueError(f"无法读取权限配置文件 {path}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError(f"权限配置文件必须是 JSON 对象: {path}")
+    try:
+        return PermissionConfig.model_validate(payload)
+    except Exception as exc:
+        raise ValueError(f"权限配置文件校验失败 {path}: {exc}") from exc
 
 
 def _needs_approval(policy: ToolPolicy) -> bool:
@@ -278,23 +305,75 @@ class PermissionEngine:
 
 
 class PermissionManager:
-    """管理生效权限模式与规则集合，驱动 PermissionEngine 完成裁决。"""
+    """加载并合并静态三层声明式配置（project < local < config），驱动裁决与可选单次审批。"""
 
-    def __init__(self, config: PermissionConfig | None = None, *, workspace_root: Path | None = None):
+    def __init__(
+        self,
+        config: PermissionConfig | None = None,
+        *,
+        workspace_root: Path | None = None,
+        data_root: Path | None = None,
+        approver: PermissionApprover | None = None,
+        load_files: bool = True,
+    ):
         effective = config or PermissionConfig()
         self._workspace_root = (workspace_root or Path.cwd()).resolve(strict=False)
-        self._mode: PermissionMode = effective.default_mode or "default"
-        self._deny_rules: tuple[PermissionRuleItem, ...] = tuple(
-            parse_rule(raw, effect="deny", source="config") for raw in effective.deny
-        )
-        self._allow_rules: tuple[PermissionRuleItem, ...] = tuple(
-            parse_rule(raw, effect="allow", source="config") for raw in effective.allow
-        )
-        self._additional_directories: tuple[Path, ...] = tuple(
-            PathMatcher.canonicalize(raw, base_dir=self._workspace_root)
-            for raw in effective.additional_directories
-            if isinstance(raw, str) and raw.strip()
-        )
+        self._approver = approver
+
+        layers: list[tuple[RuleSource, PermissionConfig, Path, str]] = []
+        if load_files:
+            if workspace_root is not None:
+                project_path = self._workspace_root / ".ethbot" / "permissions.json"
+                project_cfg = _load_permission_file(project_path, required=False)
+                if project_cfg is not None:
+                    layers.append(("project", project_cfg, self._workspace_root, str(project_path)))
+            if data_root is not None:
+                data_dir = Path(data_root).resolve(strict=False)
+                data_path = data_dir / "permissions.json"
+                data_cfg = _load_permission_file(data_path, required=False)
+                if data_cfg is not None:
+                    layers.append(("local", data_cfg, self._workspace_root, str(data_path)))
+            if workspace_root is not None:
+                local_path = self._workspace_root / ".ethbot" / "permissions.local.json"
+                local_cfg = _load_permission_file(local_path, required=False)
+                if local_cfg is not None:
+                    layers.append(("local", local_cfg, self._workspace_root, str(local_path)))
+            if effective.permissions_file:
+                custom_path = PathMatcher.canonicalize(effective.permissions_file, base_dir=self._workspace_root)
+                custom_cfg = _load_permission_file(custom_path, required=True)
+                if custom_cfg is not None:
+                    layers.append(("local", custom_cfg, custom_path.parent, str(custom_path)))
+
+        if config is not None:
+            layers.append(("config", effective, self._workspace_root, "runtime_config"))
+
+        mode: PermissionMode = "default"
+        deny_rules: list[PermissionRuleItem] = []
+        allow_rules: list[PermissionRuleItem] = []
+        additional_dirs: list[Path] = []
+        seen_dirs: set[Path] = set()
+        loaded_sources: list[str] = []
+
+        for source, layer_cfg, base_dir, label in layers:
+            loaded_sources.append(f"{source}:{label}")
+            if layer_cfg.default_mode is not None:
+                mode = layer_cfg.default_mode
+            for raw in layer_cfg.deny:
+                deny_rules.append(parse_rule(raw, effect="deny", source=source))
+            for raw in layer_cfg.allow:
+                allow_rules.append(parse_rule(raw, effect="allow", source=source))
+            for raw_dir in layer_cfg.additional_directories:
+                if isinstance(raw_dir, str) and raw_dir.strip():
+                    resolved = PathMatcher.canonicalize(raw_dir, base_dir=base_dir)
+                    if resolved not in seen_dirs:
+                        seen_dirs.add(resolved)
+                        additional_dirs.append(resolved)
+
+        self._mode: PermissionMode = mode
+        self._deny_rules: tuple[PermissionRuleItem, ...] = tuple(deny_rules)
+        self._allow_rules: tuple[PermissionRuleItem, ...] = tuple(allow_rules)
+        self._additional_directories: tuple[Path, ...] = tuple(additional_dirs)
+        self._loaded_sources: tuple[str, ...] = tuple(loaded_sources)
         self._engine = PermissionEngine()
 
     @property
@@ -317,6 +396,10 @@ class PermissionManager:
     def additional_directories(self) -> tuple[Path, ...]:
         return self._additional_directories
 
+    @property
+    def loaded_sources(self) -> tuple[str, ...]:
+        return self._loaded_sources
+
     def evaluate(self, request, policy: ToolPolicy, invocation) -> PermissionDecision:
         session_id = getattr(invocation, "session_id", "") or ""
         session_cwd = cwd_for(session_id) if session_id else self._workspace_root
@@ -330,4 +413,47 @@ class PermissionManager:
             workspace_root=self._workspace_root,
             session_cwd=session_cwd,
             additional_directories=self._additional_directories,
+        )
+
+    def resolve(self, decision: PermissionDecision, request, invocation) -> PermissionDecision:
+        """若裁决为 ask 且挂载了单次审批器，则请求单次确认；异常时按 fail-closed 拒绝。"""
+        if decision.behavior != "ask" or self._approver is None:
+            return decision
+        approval_req = ApprovalRequest(
+            tool_name=str(request.name or ""),
+            arguments=dict(request.arguments) if isinstance(request.arguments, dict) else {},
+            mode=decision.mode,
+            reason=decision.reason,
+            suggested_rule=decision.suggested_rule,
+            session_id=getattr(invocation, "session_id", "") or "",
+            turn_id=getattr(invocation, "turn_id", "") or "",
+            actor_id=getattr(invocation, "actor_id", "") or "",
+        )
+        try:
+            response = self._approver.approve(approval_req)
+            if not isinstance(response, ApprovalResponse):
+                raise TypeError("审批器返回值必须是 ApprovalResponse")
+        except Exception as exc:
+            logger.exception("权限审批器调用失败 tool=%s", request.name)
+            return PermissionDecision(
+                behavior="deny",
+                mode=decision.mode,
+                source="approver",
+                reason=f"审批调用失败: {exc}",
+                suggested_rule=decision.suggested_rule,
+            )
+        if response.approved:
+            return PermissionDecision(
+                behavior="allow",
+                mode=decision.mode,
+                source="approver",
+                reason=response.reason or "单次审批通过",
+                suggested_rule=decision.suggested_rule,
+            )
+        return PermissionDecision(
+            behavior="deny",
+            mode=decision.mode,
+            source="approver",
+            reason=response.reason or "单次审批拒绝",
+            suggested_rule=decision.suggested_rule,
         )

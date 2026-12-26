@@ -1,7 +1,7 @@
 """action / permission 权限模式与规则数据契约。"""
 from __future__ import annotations
 
-from typing import Literal
+from typing import Literal, Protocol
 
 from pydantic import Field
 
@@ -63,3 +63,29 @@ class PermissionDecision(PolicyConfig):
             "reason": self.reason,
             "suggested_rule": self.suggested_rule,
         }
+
+
+class ApprovalRequest(PolicyConfig):
+    """触发 ask 决策时提交给单次审批器的只读载荷。"""
+
+    tool_name: str = Field(min_length=1)
+    arguments: dict = Field(default_factory=dict)
+    mode: PermissionMode
+    reason: str = ""
+    suggested_rule: str | None = None
+    session_id: str = ""
+    turn_id: str = ""
+    actor_id: str = ""
+
+
+class ApprovalResponse(PolicyConfig):
+    """单次审批结果；仅决定本次工具调用是否放行。"""
+
+    approved: bool
+    reason: str = ""
+
+
+class PermissionApprover(Protocol):
+    """可选单次审批协议；未提供时 ask 裁决自动收口为阻塞。"""
+
+    def approve(self, request: ApprovalRequest) -> ApprovalResponse: ...

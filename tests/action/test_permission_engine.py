@@ -1,13 +1,17 @@
 """验证 Action 权限模式（5 Mode）与整工具级 allow/deny 优先级引擎。"""
+import json
 from types import SimpleNamespace
 
 import pytest
 
 from agent.core.action.permission import PermissionManager
 from agent.core.action.rules import parse_rule
+from agent.core.agent_loop_trace import AgentLoopTrace
+from agent.core.event_bus import EventBus
+from agent.core.perception.perception_trace import PerceptionTrace
 from agent.core.storage.sqlite.runtime_storage import RuntimeStorage
 from agent.core.tools.module import Tools
-from agent.types.action.permission import PermissionConfig
+from agent.types.action.permission import ApprovalResponse, PermissionConfig
 from agent.types.action.policy import ToolPolicy
 from agent.types.builtin_tools import (
     BashToolPolicy,
@@ -280,6 +284,201 @@ def test_bash_engine_combines_allow_deny_and_bypass_protection():
         _invocation(),
     )
     assert bypass_denied.behavior == "deny"
+
+
+def test_static_three_layer_merge_and_immutable_lower_deny(tmp_path):
+    workspace = tmp_path / "repo"
+    data_root = tmp_path / "data"
+    extra_project = tmp_path / "extra_project"
+    extra_local = tmp_path / "extra_local"
+    (workspace / ".ethbot").mkdir(parents=True)
+    data_root.mkdir()
+    extra_project.mkdir()
+    extra_local.mkdir()
+
+    # Layer 1: project
+    (workspace / ".ethbot" / "permissions.json").write_text(
+        json.dumps(
+            {
+                "default_mode": "plan",
+                "deny": ["read_file(**/.env)"],
+                "allow": ["bash(git status *)"],
+                "additional_directories": [str(extra_project)],
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Layer 2: local (data_root + permissions.local.json)
+    (data_root / "permissions.json").write_text(
+        json.dumps(
+            {
+                "default_mode": "acceptEdits",
+                "allow": ["bash(pytest *)"],
+                "additional_directories": [str(extra_local)],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (workspace / ".ethbot" / "permissions.local.json").write_text(
+        json.dumps({"deny": ["bash(rm -rf *)"]}),
+        encoding="utf-8",
+    )
+    # Layer 3: config（即使切到 bypassPermissions + allow read_file，也不能消除 project 层 deny）
+    manager = PermissionManager(
+        PermissionConfig(
+            default_mode="bypassPermissions",
+            allow=("read_file",),
+        ),
+        workspace_root=workspace,
+        data_root=data_root,
+    )
+    assert manager.mode == "bypassPermissions"
+    assert [r.source for r in manager.deny_rules] == ["project", "local"]
+    assert [r.source for r in manager.allow_rules] == ["project", "local", "config"]
+    assert extra_project.resolve() in manager.additional_directories
+    assert extra_local.resolve() in manager.additional_directories
+
+    env_denied = manager.evaluate(
+        _req("read_file", {"file_path": str(workspace / ".env")}),
+        ReadFileToolPolicy.action_contract.policy,
+        _invocation(),
+    )
+    assert env_denied.behavior == "deny"
+    assert env_denied.matched_rule is not None and env_denied.matched_rule.source == "project"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{not valid json",
+        json.dumps(["not", "an", "object"]),
+        json.dumps({"unknown_key": 1}),
+        json.dumps({"allow": ["bash()"]}),
+    ],
+)
+def test_invalid_permission_file_fails_fast(tmp_path, content):
+    workspace = tmp_path / "repo"
+    (workspace / ".ethbot").mkdir(parents=True)
+    (workspace / ".ethbot" / "permissions.json").write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError):
+        PermissionManager(workspace_root=workspace)
+
+
+def test_missing_explicit_permissions_file_fails_fast(tmp_path):
+    with pytest.raises(ValueError, match="不存在"):
+        PermissionManager(
+            PermissionConfig(permissions_file="missing.json"),
+            workspace_root=tmp_path,
+        )
+
+
+def test_single_shot_approver_and_trace_observability(tmp_path):
+    storage = RuntimeStorage.open(tmp_path / "agent.db")
+    calls = []
+    seen_requests = []
+
+    class FakeApprover:
+        def __init__(self, responses):
+            self._responses = iter(responses)
+
+        def approve(self, req):
+            seen_requests.append(req)
+            outcome = next(self._responses)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+    def execute(args, *, context):
+        calls.append(args)
+        return ToolCallResult(output={"text": "ok", "n": args["n"]})
+
+    events = EventBus()
+    sub = events.subscribe()
+    trace = AgentLoopTrace(events, PerceptionTrace())
+    approver = FakeApprover(
+        [
+            ApprovalResponse(approved=True, reason="用户确认一次"),
+            ApprovalResponse(approved=False, reason="本次拒绝执行"),
+            RuntimeError("审批通道断开"),
+        ]
+    )
+    manager = PermissionManager(PermissionConfig(default_mode="default"), approver=approver)
+    tools = Tools(trace=trace, database=storage.db, permissions=manager)
+    contract = ActionContract(_policy("write", category="shell", requires_approval=True))
+    tools.load(
+        ToolSet(
+            SimpleNamespace(
+                name="bash",
+                description="测试命令",
+                action_contract=contract,
+                parameters={"type": "object", "properties": {"n": {"type": "integer"}, "command": {"type": "string"}}, "required": ["n"]},
+                execute=execute,
+            )
+        )
+    )
+    tools.prepare()
+
+    try:
+        turn = tools.bind(_invocation())
+        # 第 1 次：审批通过 -> 放行执行，且不污染工具 result_json
+        r1 = turn.execute([ToolCallRequest(id="c1", name="bash", arguments={"n": 1, "command": "pytest -q"})])[0]
+        assert r1.ok and r1.effect_state == "succeeded"
+        assert "permission" not in r1.result_json
+        # 第 2 次：非 session 记忆，仍再次触发审批并被拒绝 -> blocked，result_json 带 permission 审计信息
+        r2 = turn.execute([ToolCallRequest(id="c2", name="bash", arguments={"n": 2, "command": "pytest -q"})])[0]
+        assert not r2.ok and r2.effect_state == "blocked"
+        assert "本次拒绝执行" in (r2.error_text or "")
+        assert r2.result_json["permission"]["behavior"] == "deny"
+        assert r2.result_json["permission"]["source"] == "approver"
+        # 第 3 次：审批器异常 -> fail-closed 拒绝
+        r3 = turn.execute([ToolCallRequest(id="c3", name="bash", arguments={"n": 3, "command": "pytest -q"})])[0]
+        assert not r3.ok and r3.effect_state == "blocked"
+        assert "审批调用失败" in (r3.error_text or "")
+        assert len(seen_requests) == 3
+        assert seen_requests[0].suggested_rule == "bash(pytest *)"
+        assert calls == [{"n": 1, "command": "pytest -q"}]
+
+        result_events = [e for e in list(sub.queue) if e.type == "tool_call_result"]
+        assert len(result_events) == 3
+        assert result_events[0].data["permission"]["behavior"] == "allow"
+        assert result_events[0].data["permission"]["source"] == "approver"
+        assert result_events[1].data["permission"]["behavior"] == "deny"
+        assert result_events[2].data["permission"]["behavior"] == "deny"
+    finally:
+        tools.stop()
+
+
+def test_unapproved_ask_without_approver_records_ask_in_trace_and_suggests_rule(tmp_path):
+    storage = RuntimeStorage.open(tmp_path / "agent.db")
+    events = EventBus()
+    sub = events.subscribe()
+    trace = AgentLoopTrace(events, PerceptionTrace())
+    tools = Tools(trace=trace, database=storage.db, permissions=PermissionManager(PermissionConfig(default_mode="default")))
+    contract = ActionContract(_policy("write", category="shell", requires_approval=True))
+    tools.load(
+        ToolSet(
+            SimpleNamespace(
+                name="bash",
+                description="测试命令",
+                action_contract=contract,
+                parameters={"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
+                execute=lambda args, *, context: ToolCallResult(output={"text": "ok"}),
+            )
+        )
+    )
+    tools.prepare()
+    try:
+        turn = tools.bind(_invocation())
+        rec = turn.execute([ToolCallRequest(id="c1", name="bash", arguments={"command": "git commit -m 'hi'"})])[0]
+        assert not rec.ok and rec.effect_state == "blocked"
+        assert "approval_required" in (rec.error_text or "")
+        assert "bash(git commit *)" in (rec.error_text or "")
+        assert rec.result_json["permission"]["behavior"] == "ask"
+        assert rec.result_json["permission"]["suggested_rule"] == "bash(git commit *)"
+        evt = next(e for e in list(sub.queue) if e.type == "tool_call_result")
+        assert evt.data["permission"]["behavior"] == "ask"
+    finally:
+        tools.stop()
 
 
 def test_turn_tools_blocks_without_reserving_writes_and_respects_role_boundary(tmp_path):

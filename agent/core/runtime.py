@@ -95,7 +95,11 @@ def build_runtime(config: RuntimeConfig | None = None, *, model_registry=None) -
     SkillRepository(skills_root, db=storage.db).record(skills.loaded())
     jobs = JobStore(data_root / "users")
     bus = MessageBus(maxsize=(config.gateway_config or GatewayConfig()).queue_size)
-    permissions = PermissionManager(config.permissions, workspace_root=ROOT)
+    permissions = PermissionManager(
+        config.permissions,
+        workspace_root=ROOT,
+        data_root=data_root,
+    )
     tools = Tools(trace=trace, database=storage.db, permissions=permissions)
     tools.load(LocalTools())
     tools.load(skills)

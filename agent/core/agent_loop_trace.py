@@ -44,12 +44,14 @@ class AgentLoopTrace:
             data={"tool_call_id": fact_id, "name": request.name, "arguments": request.arguments},
         ))
 
-    def tool_result(self, record, context):
+    def tool_result(self, record, context, *, decision=None):
         data = {
             "tool_call_id": record.tool_call_id, "name": record.tool_name,
             "ok": record.ok, "effect_state": record.effect_state, "result_preview": record.text[:self.events.config.tool_preview_chars],
             "error": record.error_text, "duration_ms": record.duration_ms,
         }
+        if decision is not None:
+            data["permission"] = decision.to_trace_dict()
         self.events.publish(LoopEvent(
             type="tool_call_result", turn_id=record.turn_id, session_id=record.session_id,
             session_key=context.session_key, data=data,
