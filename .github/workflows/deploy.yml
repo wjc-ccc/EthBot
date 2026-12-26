@@ -1,0 +1,25 @@
+name: Deploy EthBot
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  deploy:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Trigger deployment
+        env:
+          URL: ${{ secrets.DEPLOY_WEBHOOK_URL }}
+        run: |
+          if [[ -z "$URL" ]]; then
+            echo "::error::Set DEPLOY_WEBHOOK_URL in Actions secrets"
+            exit 1
+          fi
+          status=$(curl --silent --proto '=https' --max-time 60 --data '' \
+            --output /dev/null --write-out '%{http_code}' -- "$URL")
+          [[ "$status" == 2?? ]] || { echo "Webhook returned HTTP $status"; exit 1; }
