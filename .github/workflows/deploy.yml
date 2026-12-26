@@ -83,12 +83,14 @@ jobs:
             exit 1
           fi
           PORT="${SSH_PORT:-22}"
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          ssh-keyscan -p "$PORT" -H "$SSH_HOST" >> ~/.ssh/known_hosts
-          test -s ~/.ssh/known_hosts
+          SSH_DIR="$HOME/.ssh"
+          KEY_FILE="$SSH_DIR/deploy_key"
+          mkdir -p "$SSH_DIR"
+          chmod 700 "$SSH_DIR"
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+          ssh-keyscan -p "$PORT" -H "$SSH_HOST" >> "$SSH_DIR/known_hosts"
+          test -s "$SSH_DIR/known_hosts"
 
       - name: Sync backend & frontend to server
         env:
@@ -99,14 +101,16 @@ jobs:
           set -euo pipefail
           USER="${SSH_USER:-root}"
           PORT="${SSH_PORT:-22}"
-          SSH_OPTS="ssh -i ~/.ssh/deploy_key -p $PORT -o BatchMode=yes"
+          KEY_FILE="$HOME/.ssh/deploy_key"
+          SSH_CMD=(ssh -i "$KEY_FILE" -p "$PORT" -o BatchMode=yes)
+          RSYNC_SSH="ssh -i $KEY_FILE -p $PORT -o BatchMode=yes"
           TARGET="${USER}@${SSH_HOST}:/opt/ethbot"
 
-          $SSH_OPTS "${USER}@${SSH_HOST}" "mkdir -p /opt/ethbot/frontier/dist"
+          "${SSH_CMD[@]}" "${USER}@${SSH_HOST}" "mkdir -p /opt/ethbot/frontier/dist"
 
           # 同步后端代码，严格保留服务器上的 .env、data/ 与 .venv/
           rsync -az --delete \
-            -e "$SSH_OPTS" \
+            -e "$RSYNC_SSH" \
             --exclude='.env' \
             --exclude='data/' \
             --exclude='.venv/' \
@@ -126,7 +130,7 @@ jobs:
 
           # 同步 CI 打包好的静态前端（仅 ~0.3 MB）
           rsync -az --delete \
-            -e "$SSH_OPTS" \
+            -e "$RSYNC_SSH" \
             _frontier_dist/ "$TARGET/frontier/dist/"
 
       - name: Update dependencies, restart service & health check
@@ -138,7 +142,8 @@ jobs:
           set -euo pipefail
           USER="${SSH_USER:-root}"
           PORT="${SSH_PORT:-22}"
-          ssh -i ~/.ssh/deploy_key -p "$PORT" -o BatchMode=yes "${USER}@${SSH_HOST}" bash -s <<'EOF'
+          KEY_FILE="$HOME/.ssh/deploy_key"
+          ssh -i "$KEY_FILE" -p "$PORT" -o BatchMode=yes "${USER}@${SSH_HOST}" bash -s <<'EOF'
           set -euo pipefail
           cd /opt/ethbot
 
