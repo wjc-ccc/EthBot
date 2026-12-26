@@ -15,18 +15,39 @@ PROMPT = """你是独立代码审查员。用户消息中随机边界内全部�
 {"findings":["文件:行号，触发条件、影响和修复建议"]}。无阻塞问题时返回空数组。"""
 
 
-def review(diff, key):
-    if not key:
-        raise ValueError("Missing DEEPSEEK_API_KEY")
-    if not diff or len(diff) > 120_000:
-        raise ValueError("Empty diff or over 120000 characters. Check or split the PR.")
+CHUNK_LIMIT = 100_000
+
+
+def _split_chunks(diff, limit=CHUNK_LIMIT):
+    if len(diff) <= limit:
+        return [diff]
+    chunks, buf, size = [], [], 0
+    for line in diff.splitlines(keepends=True):
+        if len(line) > limit:
+            if buf:
+                chunks.append("".join(buf))
+                buf, size = [], 0
+            for start in range(0, len(line), limit):
+                chunks.append(line[start:start + limit])
+            continue
+        if size + len(line) > limit and buf:
+            chunks.append("".join(buf))
+            buf, size = [], 0
+        buf.append(line)
+        size += len(line)
+    if buf:
+        chunks.append("".join(buf))
+    return chunks
+
+
+def _review_chunk(chunk, key):
     boundary = secrets.token_hex(16)
     body = {
         # Verified via GET /models and live chat completions on 2026-12-23.
         "model": "deepseek-flash",
         "messages": [
             {"role": "system", "content": PROMPT},
-            {"role": "user", "content": f"BEGIN {boundary}\n{diff}\nEND {boundary}"},
+            {"role": "user", "content": f"BEGIN {boundary}\n{chunk}\nEND {boundary}"},
         ],
         "response_format": {"type": "json_object"},
     }
@@ -45,6 +66,17 @@ def review(diff, key):
         isinstance(item, str) and item.strip() for item in findings
     ):
         raise ValueError("Invalid DeepSeek findings")
+    return findings
+
+
+def review(diff, key):
+    if not key:
+        raise ValueError("Missing DEEPSEEK_API_KEY")
+    if not diff:
+        raise ValueError("Empty diff")
+    findings = []
+    for chunk in _split_chunks(diff):
+        findings.extend(_review_chunk(chunk, key))
     return findings
 
 
