@@ -14,6 +14,7 @@ from typing import Any, Mapping, Sequence
 
 import httpx
 
+from agent.core.model.request_context import USER_AGENT
 from agent.types.memory.experience import MemoryExperienceConfig
 from agent.types.perception.judge import JudgeConfig
 from .memory_claim_evidence import substantive_outcome
@@ -136,7 +137,11 @@ class SystemOneExperienceJudge:
         if len(questions) > 8:
             raise ExperienceJudgeError("too_many_questions")
         payload = {"model": self._model, "state": state, "questions": questions}
-        headers = {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"}
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": USER_AGENT,
+        }
         try:
             post = self._client.post if self._client is not None else httpx.post
             response = post(self._base_url, json=payload, headers=headers, timeout=self._timeout)

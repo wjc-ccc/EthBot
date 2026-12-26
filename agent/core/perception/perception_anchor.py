@@ -7,7 +7,7 @@ import json
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Sequence
 
@@ -178,7 +178,8 @@ class ModelAnchorBuilder:
         } for part in parts]
         # 工作线程只返回结果；ContextVar 的写入统一留在本次 Builder 的调用线程。
         with ThreadPoolExecutor(max_workers=min(self.config.max_workers, len(jobs))) as pool:
-            outcomes = tuple(pool.map(self._call_model, jobs))
+            futures = [pool.submit(copy_context().run, self._call_model, job) for job in jobs]
+            outcomes = tuple(future.result() for future in futures)
         self._record_calls(outcomes)
         groups = []
         for index, (part, job, outcome) in enumerate(zip(parts, jobs, outcomes), 1):

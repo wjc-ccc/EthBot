@@ -11,7 +11,7 @@ from agent.core.building_messages import build_assistant_message, build_tool_mes
 from agent.core.memory.memory_scope import build_memory_scope
 from agent.core.memory.memory_trace import MemoryTurnTrace
 from agent.core.model.media_messages import prepare_model_messages
-from agent.core.model.request_context import RequestContextRecorder
+from agent.core.model.request_context import RequestContextRecorder, model_session
 from agent.core.perception.errors import AnchorCompactionError
 from agent.core.action.runtime import TurnTools
 from agent.types.agent import AgentStatus
@@ -98,7 +98,7 @@ class Agent:
     def _execute_turn(self, state: _TurnState, event: InboundEvent) -> TurnResult:
         """准备或执行异常也要生成结果，让本轮走同一条保存路径。"""
         try:
-            with state.memory_trace.activate():
+            with model_session(state.session.session_id), state.memory_trace.activate():
                 self._freeze_inputs(state, event)
                 return self._iterate(state, iteration_limit=self.config.max_iterations,
                                      ephemeral_prompt=event.ephemeral_prompt)

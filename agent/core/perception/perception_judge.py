@@ -13,6 +13,7 @@ from typing import Sequence
 
 import httpx
 
+from agent.core.model.request_context import USER_AGENT
 from agent.core.perception.errors import ContextJudgeError
 from agent.types.perception.judge import JudgeConfig
 from agent.types.observability import ObservabilityConfig
@@ -118,6 +119,7 @@ class SystemOneContextJudge:
         headers = {
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
+            "User-Agent": USER_AGENT,
         }
         try:
             if self._client is not None:
