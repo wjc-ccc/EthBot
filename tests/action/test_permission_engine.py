@@ -3,11 +3,18 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent.core.action.permission import PermissionManager, parse_rule
+from agent.core.action.permission import PermissionManager
+from agent.core.action.rules import parse_rule
 from agent.core.storage.sqlite.runtime_storage import RuntimeStorage
 from agent.core.tools.module import Tools
 from agent.types.action.permission import PermissionConfig
 from agent.types.action.policy import ToolPolicy
+from agent.types.builtin_tools import (
+    EditFileToolPolicy,
+    MemoryEditToolPolicy,
+    ReadFileToolPolicy,
+    ScheduleToolPolicy,
+)
 from agent.types.model import ToolCallRequest
 from agent.types.runtime import RuntimeConfig
 from agent.types.tools import ActionContract, ToolCallResult, ToolInvocationContext
@@ -138,10 +145,104 @@ def test_wildcard_rule_matches_any_tool():
     assert decision.matched_rule is not None and decision.matched_rule.tool == "*"
 
 
-@pytest.mark.parametrize("raw", ["", "   ", "bad tool", "bash()" , "bash(git *)"])
-def test_parse_rule_rejects_invalid_phase1_syntax(raw):
+@pytest.mark.parametrize("raw", ["", "   ", "bad tool", "bash()", "*(foo)"])
+def test_parse_rule_rejects_invalid_syntax(raw):
     with pytest.raises(ValueError):
         parse_rule(raw, effect="allow")
+
+
+def test_accept_edits_respects_workspace_and_additional_directories(tmp_path):
+    workspace = tmp_path / "repo"
+    extra = tmp_path / "shared"
+    outside = tmp_path / "outside"
+    workspace.mkdir()
+    extra.mkdir()
+    outside.mkdir()
+
+    manager = PermissionManager(
+        PermissionConfig(
+            default_mode="acceptEdits",
+            additional_directories=(str(extra),),
+        ),
+        workspace_root=workspace,
+    )
+    edit_policy = EditFileToolPolicy.action_contract.policy
+
+    inside_decision = manager.evaluate(
+        _req("edit_file", {"file_path": str(workspace / "a.py")}),
+        edit_policy,
+        _invocation(),
+    )
+    assert inside_decision.behavior == "allow"
+
+    extra_decision = manager.evaluate(
+        _req("edit_file", {"file_path": str(extra / "b.py")}),
+        edit_policy,
+        _invocation(),
+    )
+    assert extra_decision.behavior == "allow"
+
+    outside_decision = manager.evaluate(
+        _req("edit_file", {"file_path": str(outside / "c.py")}),
+        edit_policy,
+        _invocation(),
+    )
+    assert outside_decision.behavior == "ask"
+    assert outside_decision.suggested_rule is not None
+
+
+def test_specifier_deny_and_allow_rules_for_path_and_business_tools(tmp_path):
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    manager = PermissionManager(
+        PermissionConfig(
+            default_mode="default",
+            allow=("edit_file(/src/**/*.py)", "schedule(add:prompt)"),
+            deny=("read_file(**/.env)", "memory_edit(card_delete)"),
+        ),
+        workspace_root=workspace,
+    )
+
+    assert (
+        manager.evaluate(
+            _req("read_file", {"file_path": str(workspace / "sub" / ".env")}),
+            ReadFileToolPolicy.action_contract.policy,
+            _invocation(),
+        ).behavior
+        == "deny"
+    )
+    assert (
+        manager.evaluate(
+            _req("edit_file", {"file_path": str(workspace / "src" / "core" / "a.py")}),
+            EditFileToolPolicy.action_contract.policy,
+            _invocation(),
+        ).behavior
+        == "allow"
+    )
+    assert (
+        manager.evaluate(
+            _req("edit_file", {"file_path": str(workspace / "README.md")}),
+            EditFileToolPolicy.action_contract.policy,
+            _invocation(),
+        ).behavior
+        == "ask"
+    )
+    assert (
+        manager.evaluate(
+            _req("memory_edit", {"operation": "card_delete"}),
+            MemoryEditToolPolicy.action_contract.operations["card_delete"],
+            _invocation(),
+        ).behavior
+        == "deny"
+    )
+    assert (
+        manager.evaluate(
+            _req("schedule", {"action": "add", "kind": "prompt"}),
+            ScheduleToolPolicy.action_contract.policy,
+            _invocation(),
+        ).behavior
+        == "allow"
+    )
 
 
 def test_turn_tools_blocks_without_reserving_writes_and_respects_role_boundary(tmp_path):
