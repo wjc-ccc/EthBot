@@ -61,6 +61,7 @@ jobs:
   deploy:
     name: Deploy to Production
     needs: [backend, frontend]
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -76,21 +77,28 @@ jobs:
           SSH_HOST: ${{ secrets.SSH_HOST }}
           SSH_PORT: ${{ secrets.SSH_PORT }}
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
-          if [[ -z "$SSH_HOST" || -z "$SSH_PRIVATE_KEY" ]]; then
-            echo "::error::Missing required Actions secrets: SSH_HOST and SSH_PRIVATE_KEY"
+          if [[ -z "$SSH_HOST" || -z "$SSH_PRIVATE_KEY" || -z "$SSH_KNOWN_HOSTS" ]]; then
+            echo "::error::Missing required Actions secrets: SSH_HOST, SSH_PRIVATE_KEY, and SSH_KNOWN_HOSTS"
             exit 1
           fi
           PORT="${SSH_PORT:-22}"
+          if [[ ! "$PORT" =~ ^[0-9]+$ ]]; then
+            echo "::error::SSH_PORT must be numeric"
+            exit 1
+          fi
           SSH_DIR="$HOME/.ssh"
           KEY_FILE="$SSH_DIR/deploy_key"
+          KNOWN_HOSTS="$SSH_DIR/known_hosts"
           mkdir -p "$SSH_DIR"
           chmod 700 "$SSH_DIR"
           printf '%s\n' "$SSH_PRIVATE_KEY" > "$KEY_FILE"
           chmod 600 "$KEY_FILE"
-          ssh-keyscan -p "$PORT" -H "$SSH_HOST" >> "$SSH_DIR/known_hosts"
-          test -s "$SSH_DIR/known_hosts"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$KNOWN_HOSTS"
+          chmod 644 "$KNOWN_HOSTS"
+          test -s "$KNOWN_HOSTS"
 
       - name: Sync backend & frontend to server
         env:
@@ -102,8 +110,9 @@ jobs:
           USER="${SSH_USER:-root}"
           PORT="${SSH_PORT:-22}"
           KEY_FILE="$HOME/.ssh/deploy_key"
-          SSH_CMD=(ssh -i "$KEY_FILE" -p "$PORT" -o BatchMode=yes)
-          RSYNC_SSH="ssh -i $KEY_FILE -p $PORT -o BatchMode=yes"
+          KNOWN_HOSTS="$HOME/.ssh/known_hosts"
+          SSH_CMD=(ssh -i "$KEY_FILE" -p "$PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$KNOWN_HOSTS")
+          RSYNC_SSH="ssh -i $KEY_FILE -p $PORT -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN_HOSTS"
           TARGET="${USER}@${SSH_HOST}:/opt/ethbot"
 
           "${SSH_CMD[@]}" "${USER}@${SSH_HOST}" "mkdir -p /opt/ethbot/frontier/dist"
@@ -143,9 +152,18 @@ jobs:
           USER="${SSH_USER:-root}"
           PORT="${SSH_PORT:-22}"
           KEY_FILE="$HOME/.ssh/deploy_key"
-          ssh -i "$KEY_FILE" -p "$PORT" -o BatchMode=yes "${USER}@${SSH_HOST}" bash -s <<'EOF'
+          KNOWN_HOSTS="$HOME/.ssh/known_hosts"
+          ssh -i "$KEY_FILE" -p "$PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$KNOWN_HOSTS" "${USER}@${SSH_HOST}" bash -s <<'EOF'
           set -euo pipefail
           cd /opt/ethbot
+
+          if ! getent group ethbot >/dev/null 2>&1; then
+            groupadd --system ethbot
+          fi
+          if ! id -u ethbot >/dev/null 2>&1; then
+            echo "[deploy] creating dedicated low-privilege user ethbot..."
+            useradd --system --gid ethbot --home-dir /opt/ethbot --shell /usr/sbin/nologin ethbot
+          fi
 
           if [[ ! -x .venv/bin/python ]]; then
             python3 -m venv .venv
@@ -159,6 +177,14 @@ jobs:
             echo "$REQ_HASH" > .venv/.requirements.sha256
           else
             echo "[deploy] requirements.txt unchanged, skipping pip install"
+          fi
+
+          mkdir -p /opt/ethbot/data
+          chown -R ethbot:ethbot /opt/ethbot
+          chmod 755 /opt/ethbot /opt/ethbot/frontier /opt/ethbot/frontier/dist
+          chmod 700 /opt/ethbot/data
+          if [[ -f /opt/ethbot/.env ]]; then
+            chmod 600 /opt/ethbot/.env
           fi
 
           if [[ ! -f /etc/systemd/system/ethbot.service ]] || ! cmp -s deploy/ethbot.service /etc/systemd/system/ethbot.service; then
