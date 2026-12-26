@@ -1,6 +1,7 @@
 """Action 权限规则解析、确定性 Glob 编译与参数级匹配器。"""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import os
 import re
 from collections.abc import Sequence
@@ -11,6 +12,12 @@ from agent.types.action.policy import ToolPolicy
 
 _TOOL_NAME_RE = re.compile(r"^[a-zA-Z0-9_.*-]+$")
 _WINDOWS_DRIVE_RE = re.compile(r"^[a-zA-Z]:/")
+_ENV_PREFIX_RE = re.compile(r"""^(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)+""")
+_UNSAFE_CMD_HEADS: frozenset[str] = frozenset({"iex", "invoke-expression", "invoke-command", "icm"})
+_SUBCOMMAND_CLIS: frozenset[str] = frozenset(
+    {"git", "npm", "pnpm", "yarn", "uv", "pip", "docker", "kubectl", "cargo", "go", "gh"}
+)
+_SHELL_ESCAPE_TARGETS: frozenset[str] = frozenset(" \t\r\n&|;><()$`\"'\\")
 
 PATH_TOOLS: frozenset[str] = frozenset({"read_file", "write_file", "edit_file", "glob", "grep"})
 
@@ -291,3 +298,363 @@ class TargetMatcher:
         if targets:
             return f"{tool_name}({targets[-1]})"
         return tool_name
+
+
+@dataclass(frozen=True)
+class _BashAnalysis:
+    full: str
+    subcommands: tuple[str, ...]
+    embedded: tuple[str, ...]
+    has_unsafe_construct: bool
+
+
+def _normalize_command(command: str) -> str:
+    """折叠多余空白，便于精确与词边界比较。"""
+    return " ".join(command.strip().split())
+
+
+def _extract_command_subst(text: str, start: int) -> tuple[str, int, bool]:
+    """从 $( 处提取命令替换体，返回 (内部文本, 结束位置下一索引, 是否正常闭合)。"""
+    depth = 1
+    i = start + 2
+    n = len(text)
+    in_single = False
+    in_double = False
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[start + 2 : i].strip(), i + 1, True
+        i += 1
+    return text[start + 2 :].strip(), n, False
+
+
+def _is_fd_merge(text: str, gt_index: int) -> bool:
+    """判断 > 是否仅为纯流合并（>&1 / >&2），不涉及写文件。"""
+    if gt_index + 2 >= len(text):
+        return False
+    if text[gt_index + 1] != "&" or text[gt_index + 2] not in {"1", "2"}:
+        return False
+    after = gt_index + 3
+    if after >= len(text):
+        return True
+    return text[after] in " \t\r\n;|&)"
+
+
+def _strip_env_prefix(command: str) -> str | None:
+    """剥离前导环境变量赋值与 env 包装，仅用于从严 deny 检查。"""
+    text = command.strip()
+    changed = False
+    while True:
+        match = _ENV_PREFIX_RE.match(text)
+        if match:
+            text = text[match.end() :].lstrip()
+            changed = True
+            continue
+        if text.startswith("env ") or text.startswith("env\t"):
+            text = text[3:].lstrip()
+            changed = True
+            continue
+        break
+    return text if changed and text else None
+
+
+def _compile_bash_specifier(specifier: str) -> re.Pattern[str]:
+    """将 Bash specifier 编译为正则：保留末尾 ' *' 词边界与 \\* 字面星号。"""
+    spec = _normalize_command(specifier)
+    parts: list[str] = []
+    i = 0
+    n = len(spec)
+    while i < n:
+        if spec[i] == "\\" and i + 1 < n and spec[i + 1] == "*":
+            parts.append(re.escape("*"))
+            i += 2
+        elif i == n - 2 and spec[i:] == " *":
+            parts.append("(?: .*)?")
+            i += 2
+        elif spec[i] == "*":
+            parts.append(".*")
+            i += 1
+        else:
+            parts.append(re.escape(spec[i]))
+            i += 1
+    return re.compile(rf"\A{''.join(parts)}\Z")
+
+
+class BashMatcher:
+    """Bash/PowerShell 命令拆分、危险构造防护、词边界通配与非对称 allow/deny 匹配器。"""
+
+    @classmethod
+    def analyze(cls, command: str) -> _BashAnalysis:
+        text = command.strip()
+        if not text:
+            return _BashAnalysis(full="", subcommands=(), embedded=(), has_unsafe_construct=True)
+
+        subcommands: list[str] = []
+        embedded: list[str] = []
+        buf: list[str] = []
+        in_single = False
+        in_double = False
+        unsafe = False
+
+        def flush() -> None:
+            piece = "".join(buf).strip()
+            buf.clear()
+            if piece:
+                subcommands.append(piece)
+
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+
+            if in_single:
+                buf.append(ch)
+                if ch == "'":
+                    in_single = False
+                i += 1
+                continue
+
+            if in_double:
+                if ch == "\\" and i + 1 < n:
+                    buf.append(text[i : i + 2])
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_double = False
+                    buf.append(ch)
+                    i += 1
+                    continue
+                if ch == "$" and i + 1 < n and text[i + 1] == "(":
+                    unsafe = True
+                    inner, end_idx, _ = _extract_command_subst(text, i)
+                    if inner:
+                        embedded.append(inner)
+                    buf.append(text[i:end_idx])
+                    i = end_idx
+                    continue
+                if ch == "`":
+                    unsafe = True
+                    close_idx = text.find("`", i + 1)
+                    if close_idx != -1:
+                        inner = text[i + 1 : close_idx].strip()
+                        if inner:
+                            embedded.append(inner)
+                        buf.append(text[i : close_idx + 1])
+                        i = close_idx + 1
+                    else:
+                        buf.append(ch)
+                        i += 1
+                    continue
+                buf.append(ch)
+                i += 1
+                continue
+
+            # 引号外词法扫描
+            if ch == "\\" and i + 1 < n and text[i + 1] in _SHELL_ESCAPE_TARGETS:
+                buf.append(text[i : i + 2])
+                i += 2
+                continue
+            if ch == "'":
+                in_single = True
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == '"':
+                in_double = True
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and text[i + 1] == "(":
+                unsafe = True
+                inner, end_idx, _ = _extract_command_subst(text, i)
+                if inner:
+                    embedded.append(inner)
+                buf.append(text[i:end_idx])
+                i = end_idx
+                continue
+            if ch == "`":
+                unsafe = True
+                close_idx = text.find("`", i + 1)
+                if close_idx != -1:
+                    inner = text[i + 1 : close_idx].strip()
+                    if inner:
+                        embedded.append(inner)
+                    buf.append(text[i : close_idx + 1])
+                    i = close_idx + 1
+                else:
+                    buf.append(ch)
+                    i += 1
+                continue
+            if ch in {"<", ">"} and i + 1 < n and text[i + 1] == "(":
+                unsafe = True
+                buf.append(text[i : i + 2])
+                i += 2
+                continue
+            if text.startswith("&&", i) or text.startswith("||", i):
+                flush()
+                i += 2
+                continue
+            if ch in {";", "|", "\n", "\r"}:
+                flush()
+                i += 1
+                continue
+            if ch == "&":
+                # 单独的 & 可能是后台运行符或 PowerShell 调用运算符；均视为不安全并作为拆分边界。
+                unsafe = True
+                flush()
+                i += 1
+                continue
+            if ch == ">":
+                if _is_fd_merge(text, i):
+                    buf.append(text[i : i + 3])
+                    i += 3
+                    continue
+                unsafe = True
+                buf.append(ch)
+                i += 1
+                continue
+            if ch in {"(", "{"} and not "".join(buf).strip():
+                unsafe = True
+                buf.append(ch)
+                i += 1
+                continue
+
+            buf.append(ch)
+            i += 1
+
+        flush()
+        if in_single or in_double or not subcommands:
+            unsafe = True
+        for sub in subcommands:
+            head = sub.split(maxsplit=1)[0].strip("'\"").lower()
+            if head in _UNSAFE_CMD_HEADS:
+                unsafe = True
+                break
+        return _BashAnalysis(
+            full=text,
+            subcommands=tuple(subcommands),
+            embedded=tuple(embedded),
+            has_unsafe_construct=unsafe,
+        )
+
+    @classmethod
+    def split_commands(cls, command: str) -> tuple[list[str], bool]:
+        analysis = cls.analyze(command)
+        return list(analysis.subcommands), analysis.has_unsafe_construct
+
+    @staticmethod
+    def matches_specifier(command: str, specifier: str) -> bool:
+        cmd = _normalize_command(command)
+        spec = _normalize_command(specifier)
+        if not cmd or not spec:
+            return False
+        if spec == "*":
+            return True
+        return _compile_bash_specifier(spec).fullmatch(cmd) is not None
+
+    @classmethod
+    def _deny_candidates(cls, command: str) -> list[str]:
+        analysis = cls.analyze(command)
+        candidates: list[str] = []
+        seen: set[str] = set()
+
+        def push(item: str) -> None:
+            cleaned = item.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                candidates.append(cleaned)
+
+        push(analysis.full)
+        for sub in analysis.subcommands:
+            push(sub)
+            stripped = _strip_env_prefix(sub)
+            if stripped:
+                push(stripped)
+        for emb in analysis.embedded:
+            push(emb)
+            sub_analysis = cls.analyze(emb)
+            for sub in sub_analysis.subcommands:
+                push(sub)
+                stripped = _strip_env_prefix(sub)
+                if stripped:
+                    push(stripped)
+        return candidates
+
+    @classmethod
+    def matches_rules(
+        cls,
+        command: str,
+        rules: Sequence[PermissionRuleItem],
+        *,
+        require_all_subcommands: bool,
+    ) -> PermissionRuleItem | None:
+        if not rules:
+            return None
+        for rule in rules:
+            if rule.specifier is None or _normalize_command(rule.specifier) == "*":
+                return rule
+
+        if not command or not command.strip():
+            return None
+
+        if not require_all_subcommands:
+            candidates = cls._deny_candidates(command)
+            for rule in rules:
+                if rule.specifier is None:
+                    return rule
+                if any(cls.matches_specifier(cand, rule.specifier) for cand in candidates):
+                    return rule
+            return None
+
+        analysis = cls.analyze(command)
+        if analysis.has_unsafe_construct or not analysis.subcommands:
+            return None
+
+        first_matched: PermissionRuleItem | None = None
+        for sub in analysis.subcommands:
+            matched_for_sub = next(
+                (rule for rule in rules if rule.specifier is not None and cls.matches_specifier(sub, rule.specifier)),
+                None,
+            )
+            if matched_for_sub is None:
+                return None
+            if first_matched is None:
+                first_matched = matched_for_sub
+        return first_matched
+
+    @classmethod
+    def suggest_rule(cls, command: str) -> str:
+        analysis = cls.analyze(command)
+        sample = analysis.subcommands[0] if analysis.subcommands else command.strip()
+        tokens = sample.split()
+        if not tokens:
+            return "bash"
+        head = tokens[0].strip("'\"")
+        if not head:
+            return "bash"
+        if head.lower() in _SUBCOMMAND_CLIS and len(tokens) >= 2:
+            second = tokens[1].strip("'\"")
+            if second and not second.startswith("-"):
+                return f"bash({head} {second} *)"
+        return f"bash({head} *)"

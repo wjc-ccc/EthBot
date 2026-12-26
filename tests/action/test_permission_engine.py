@@ -10,6 +10,7 @@ from agent.core.tools.module import Tools
 from agent.types.action.permission import PermissionConfig
 from agent.types.action.policy import ToolPolicy
 from agent.types.builtin_tools import (
+    BashToolPolicy,
     EditFileToolPolicy,
     MemoryEditToolPolicy,
     ReadFileToolPolicy,
@@ -243,6 +244,42 @@ def test_specifier_deny_and_allow_rules_for_path_and_business_tools(tmp_path):
         ).behavior
         == "allow"
     )
+
+
+def test_bash_engine_combines_allow_deny_and_bypass_protection():
+    bash_policy = BashToolPolicy.action_contract.policy
+    manager = PermissionManager(
+        PermissionConfig(
+            default_mode="default",
+            allow=("bash(git status *)", "bash(pytest *)"),
+            deny=("bash(rm -rf *)",),
+        )
+    )
+
+    assert manager.evaluate(_req("bash", {"command": "git status && pytest -q"}), bash_policy, _invocation()).behavior == "allow"
+
+    ask_decision = manager.evaluate(_req("bash", {"command": "git status && whoami"}), bash_policy, _invocation())
+    assert ask_decision.behavior == "ask"
+    assert ask_decision.suggested_rule == "bash(git status *)"
+
+    deny_decision = manager.evaluate(_req("bash", {"command": "git status && rm -rf /"}), bash_policy, _invocation())
+    assert deny_decision.behavior == "deny"
+    assert deny_decision.matched_rule is not None and deny_decision.matched_rule.raw == "bash(rm -rf *)"
+
+    # 即使在 bypassPermissions 下，嵌套在命令替换里的 deny 依然必须拦截
+    bypass_manager = PermissionManager(
+        PermissionConfig(
+            default_mode="bypassPermissions",
+            allow=("bash",),
+            deny=("bash(rm -rf *)",),
+        )
+    )
+    bypass_denied = bypass_manager.evaluate(
+        _req("bash", {"command": 'echo "$(rm -rf /)"'}),
+        bash_policy,
+        _invocation(),
+    )
+    assert bypass_denied.behavior == "deny"
 
 
 def test_turn_tools_blocks_without_reserving_writes_and_respects_role_boundary(tmp_path):

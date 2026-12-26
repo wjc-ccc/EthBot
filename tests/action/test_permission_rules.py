@@ -4,7 +4,7 @@ import os
 
 import pytest
 
-from agent.core.action.rules import PathMatcher, TargetMatcher, glob_to_regex, parse_rule
+from agent.core.action.rules import BashMatcher, PathMatcher, TargetMatcher, glob_to_regex, parse_rule
 from agent.types.action.policy import ToolPolicy
 from agent.types.builtin_tools import (
     BindMailboxToolPolicy,
@@ -156,3 +156,100 @@ def test_target_matcher_extracts_single_and_compound_business_targets():
 
     generic_policy = ToolPolicy(when_to_use="测试", when_not_to_use="线上")
     assert TargetMatcher.extract_targets({"operation": "sync"}, generic_policy) == ("sync",)
+
+
+def test_bash_matcher_word_boundary_exact_and_wildcards():
+    assert BashMatcher.matches_specifier("git diff", "git diff *")
+    assert BashMatcher.matches_specifier("git diff HEAD~1", "git diff *")
+    assert not BashMatcher.matches_specifier("git difftool", "git diff *")
+    assert not BashMatcher.matches_specifier("git diff_other", "git diff *")
+
+    assert BashMatcher.matches_specifier("git status", "git status")
+    assert not BashMatcher.matches_specifier("git status -s", "git status")
+
+    assert BashMatcher.matches_specifier("git checkout main", "git * main")
+    assert BashMatcher.matches_specifier("git -C repo diff HEAD", "git * diff *")
+    assert not BashMatcher.matches_specifier("git -C repo difftool", "git * diff *")
+
+    assert BashMatcher.matches_specifier("echo *", r"echo \*")
+    assert not BashMatcher.matches_specifier("echo abc", r"echo \*")
+
+
+def test_bash_matcher_splits_compound_commands_and_preserves_quotes_and_windows_paths():
+    subs, unsafe = BashMatcher.split_commands('git status && echo "a && b" | pytest tests\\action\\test_tools.py')
+    assert not unsafe
+    assert subs == ["git status", 'echo "a && b"', r"pytest tests\action\test_tools.py"]
+
+    multiline_subs, multiline_unsafe = BashMatcher.split_commands("git status\npytest -q")
+    assert not multiline_unsafe
+    assert multiline_subs == ["git status", "pytest -q"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git status && whoami",
+        "git status; whoami",
+        "git status || whoami",
+        "git status | cat",
+        "git status > out.txt",
+        "git status >> out.txt",
+        "git status 2> err.txt",
+        "echo $(whoami)",
+        'echo "$(whoami)"',
+        "echo `id`",
+        "diff <(git status) <(git diff)",
+        'echo "unterminated',
+        "FOO=1 git status",
+        "(git status)",
+        "iex 'git status'",
+        "git status & whoami",
+    ],
+)
+def test_bash_allow_blocks_compound_bypass_and_unsafe_constructs(command):
+    allow_rules = (
+        parse_rule("bash(git status *)", effect="allow"),
+        parse_rule("bash(echo *)", effect="allow"),
+        parse_rule("bash(diff *)", effect="allow"),
+    )
+    assert BashMatcher.matches_rules(command, allow_rules, require_all_subcommands=True) is None
+
+
+def test_bash_allow_accepts_all_covered_subcommands_and_fd_merge():
+    allow_rules = (
+        parse_rule("bash(git status *)", effect="allow"),
+        parse_rule("bash(pytest *)", effect="allow"),
+    )
+    matched = BashMatcher.matches_rules(
+        "git status && pytest tests\\action -q 2>&1",
+        allow_rules,
+        require_all_subcommands=True,
+    )
+    assert matched is not None
+    assert matched.raw == "bash(git status *)"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm -rf /tmp/x",
+        "git status && rm -rf /",
+        "git status; rm -rf /",
+        "git status & rm -rf /",
+        "FOO=1 BAR=2 rm -rf /",
+        "env FOO=1 rm -rf /",
+        'echo "$(rm -rf /)"',
+        "echo `rm -rf /`",
+    ],
+)
+def test_bash_deny_catches_compound_env_prefix_and_embedded_substitutions(command):
+    deny_rules = (parse_rule("bash(rm -rf *)", effect="deny"),)
+    matched = BashMatcher.matches_rules(command, deny_rules, require_all_subcommands=False)
+    assert matched is not None
+    assert matched.raw == "bash(rm -rf *)"
+
+
+def test_bash_suggest_rule():
+    assert BashMatcher.suggest_rule('git commit -m "fix"') == "bash(git commit *)"
+    assert BashMatcher.suggest_rule("pytest tests/action -q") == "bash(pytest *)"
+    assert BashMatcher.suggest_rule("   ") == "bash"

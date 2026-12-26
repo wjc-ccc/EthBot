@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 
-from agent.core.action.rules import PATH_TOOLS, PathMatcher, TargetMatcher, parse_rule
+from agent.core.action.rules import PATH_TOOLS, BashMatcher, PathMatcher, TargetMatcher, parse_rule
 from agent.core.tools.local_support import cwd_for
 from agent.types.action.permission import (
     PermissionConfig,
@@ -53,6 +53,7 @@ class PermissionEngine:
             deny_rules,
             workspace_root=effective_workspace,
             session_cwd=effective_cwd,
+            require_all_subcommands=False,
         )
         if denied is not None:
             return PermissionDecision(
@@ -80,6 +81,7 @@ class PermissionEngine:
             allow_rules,
             workspace_root=effective_workspace,
             session_cwd=effective_cwd,
+            require_all_subcommands=True,
         )
         if allowed is not None:
             return PermissionDecision(
@@ -110,10 +112,19 @@ class PermissionEngine:
         *,
         workspace_root: Path,
         session_cwd: Path,
+        require_all_subcommands: bool,
     ) -> PermissionRuleItem | None:
         applicable = [rule for rule in rules if rule.tool == "*" or rule.tool == tool_name]
         if not applicable:
             return None
+
+        if tool_name == "bash":
+            command = args.get("command") if isinstance(args.get("command"), str) else ""
+            return BashMatcher.matches_rules(
+                command,
+                applicable,
+                require_all_subcommands=require_all_subcommands,
+            )
 
         target_path = (
             PathMatcher.extract_path(tool_name, args, session_cwd=session_cwd)
@@ -147,6 +158,9 @@ class PermissionEngine:
         workspace_root: Path,
         session_cwd: Path,
     ) -> str:
+        if tool_name == "bash":
+            command = args.get("command") if isinstance(args.get("command"), str) else ""
+            return BashMatcher.suggest_rule(command)
         if tool_name in PATH_TOOLS:
             target_path = PathMatcher.extract_path(tool_name, args, session_cwd=session_cwd)
             return PathMatcher.suggest_rule(tool_name, target_path, workspace_root=workspace_root)
