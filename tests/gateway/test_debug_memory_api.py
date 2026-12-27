@@ -111,7 +111,9 @@ def _stop_server(server):
 
 def _request(port, method, path, *, headers=None, body=None):
     conn = HTTPConnection("127.0.0.1", port, timeout=5)
-    payload = json.dumps(body).encode("utf-8") if body is not None else None
+    payload = body
+    if body is not None and not isinstance(body, bytes):
+        payload = json.dumps(body).encode("utf-8")
     conn.request(method, path, body=payload, headers=headers or {})
     resp = conn.getresponse()
     raw = resp.read().decode("utf-8")
@@ -199,6 +201,16 @@ def test_debug_session_returns_messages_when_flag_on(memory_stack):
         assert body["session_key"] == memory_stack["session_key"]
         assert body["session_id"] == memory_stack["session"].session_id
         assert any(m.get("content_text") == "debug-me" for m in body["messages"])
+    finally:
+        _stop_server(server)
+
+
+def test_invalid_table_pagination_is_a_json_error(memory_stack):
+    server, port = _start_server(_gateway(memory_stack), enable_memory_debug=True)
+    try:
+        status, body = _get(port, "/api/debug/tables/rows?limit=invalid")
+        assert status == 400
+        assert "limit" in body["error"]
     finally:
         _stop_server(server)
 

@@ -168,7 +168,7 @@ npm.cmd --prefix frontier run build
 
 ## 从 PR 到生产部署
 
-1. 向 `main` 提交 PR 后，[EthBot CI](.github/workflows/ci.yml) 并行运行 Python 测试和 Frontier 测试与构建。两项结束后，只要工作流未取消，DeepSeek 就会审查 PR 差异。三项检查通过后，由仓库所有者复核并手动合并。分支与审查规则见 [AGENTS.md](AGENTS.md)。
+1. 向 `main` 提交 PR 后，[EthBot CI](.github/workflows/ci.yml) 并行运行 Python 测试和 Frontier 测试与构建。两项检查通过后，由仓库所有者复核并手动合并。分支与审查规则见 [AGENTS.md](AGENTS.md)。
 2. 推送到 `main` 会触发 [Deploy EthBot](.github/workflows/deploy.yml)。工作流也支持手动运行，只有 `main` 可以执行生产部署。重新测试、构建通过后，用 SSH 和 rsync 将后端与前端构建产物同步到 `/opt/ethbot`，保留服务器上的 `.env`、`data/` 和 `.venv/`。同步使用 `--delete`，同步范围内仅在服务器存在的文件会被删除。
 3. 部署需要 Actions Secrets `SSH_HOST`、`SSH_PRIVATE_KEY` 和 `SSH_KNOWN_HOSTS`。可选的 `SSH_USER`、`SSH_PORT` 默认分别为 `root`、`22`。部署账号需能管理系统用户和 systemd 服务。脚本按依赖变化更新虚拟环境，重启 [ethbot.service](deploy/ethbot.service)，后端进程以 `ethbot` 用户运行。
 4. 在对应提交的 Actions 记录里查看部署作业。脚本检查服务处于活动状态，并从服务器本机请求 `http://127.0.0.1:8000/api/status`，收到 `200` 或 `401` 即通过。公网访问、模型回答和消息平台回送需要另外验证。
