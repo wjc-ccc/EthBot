@@ -106,7 +106,7 @@ class SnapshotMemory:
             return self.loader.freeze(scope, session_id=session_id, query=query, persist=persist)
         return self.snapshots.get(session_id)
 
-    def activity(self, scope, *, running):
+    def activity(self, scope, *, running, session_id=None):
         pass
 
     def record_exposure(self, *args, **kwargs):

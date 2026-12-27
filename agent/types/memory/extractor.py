@@ -18,6 +18,8 @@ class MemoryExtractionConfig:
     fragment_overlap_cap: int = 128
     fragment_overlap_divisor: int = 8
     context_user_chars: int = 512
+    background_turns: int = 2
+    background_max_chars: int = 1200
     related_card_limit: int = 8
     card_page_size: int = 100
     card_scan_limit: int = 400
@@ -27,3 +29,5 @@ class MemoryExtractionConfig:
                      "related_card_limit", "card_page_size", "card_scan_limit"):
             _positive_int(name, getattr(self, name))
         _positive_int("fragment_overlap_cap", self.fragment_overlap_cap, minimum=0)
+        _positive_int("background_turns", self.background_turns, minimum=0)
+        _positive_int("background_max_chars", self.background_max_chars, minimum=0)

@@ -1,13 +1,37 @@
-"""召回与冻结使用同一段完整经验文本和围栏预算。"""
+"""召回与冻结使用同一段完整卡片文本和围栏预算。"""
+import re
 
 from agent.types.prompt import PromptConfig
 
+_FENCE_TAGS = (
+    "memory-context",
+    "memory-layer",
+    "memory-preferences",
+    "memory-facts",
+    "memory-experiences",
+)
+
+
+def sanitize_memory_tags(text: str) -> str:
+    for tag in _FENCE_TAGS:
+        text = re.sub(rf"</{tag}\s*>", f"&lt;/{tag}&gt;", text, flags=re.IGNORECASE)
+        text = re.sub(rf"<{tag}(?=[\s>/]|$)", f"&lt;{tag}", text, flags=re.IGNORECASE)
+    return text
+
 
 def experience_entry(reference: str, reason: str, content: str) -> str:
-    for tag in ("memory-context", "memory-layer", "memory-experiences"):
-        content = content.replace(f"<{tag}", f"&lt;{tag}")
-        content = content.replace(f"</{tag}>", f"&lt;/{tag}&gt;")
+    content = sanitize_memory_tags(content)
     return f"[{reference}; {reason}]\n{content}"
+
+
+def preferences_block(entries, *, note=None) -> str:
+    note = PromptConfig().memory_preferences_note if note is None else note
+    return "<memory-preferences>\n" + note + "\n" + "\n\n".join(entries) + "\n</memory-preferences>"
+
+
+def facts_block(entries, *, note=None) -> str:
+    note = PromptConfig().memory_facts_note if note is None else note
+    return "<memory-facts>\n" + note + "\n" + "\n\n".join(entries) + "\n</memory-facts>"
 
 
 def experience_block(entries, *, note=None) -> str:

@@ -1,5 +1,6 @@
 """Freeze Markdown and selected experience content once for the current turn."""
 from __future__ import annotations
+import inspect
 import time
 from pathlib import Path
 from collections.abc import Callable, Iterable
@@ -36,7 +37,9 @@ class MemoryContextLoader:
         recorder = current_recorder() or MemoryRecorder(MemoryRun(scope_key=scope.storage_key, name="memory.freeze"))
         with recorder.activate(), trace_operation("memory.freeze", inputs={"query": query}) as evidence:
             snapshot = self._freeze(scope, session_id=session_id, query=query, persist=persist)
-            evidence["outputs"] = dict(document_count=len(snapshot.documents), selected_count=len(snapshot.experience_entries),
+            evidence["outputs"] = dict(document_count=len(snapshot.documents),
+                pinned_count=len(snapshot.pinned_preferences),
+                selected_count=len(snapshot.experience_entries),
                 diagnostics=[d.model_dump(mode="json") for d in snapshot.diagnostics])
         return snapshot.model_copy(update={"trace_steps": recorder.snapshot().steps})
 
@@ -63,6 +66,61 @@ class MemoryContextLoader:
             except (OSError, UnicodeError, MemoryManualError) as exc:
                 diagnostics.append(MemoryDiagnostic(code="memory_document_unreadable", message=f"{source}: {exc!r}"))
 
+        pinned: list[ExperienceEntry] = []
+        with trace_operation("memory.pinned_preferences", inputs=dict(
+            limit=self.config.pinned_preference_limit,
+            max_chars=self.config.pinned_preference_max_chars,
+        )) as evidence:
+            if (
+                self._experience_retriever is None
+                or not hasattr(self._experience_retriever, "pinned_preferences")
+                or not is_personal_scope(scope)
+                or self.config.pinned_preference_limit <= 0
+                or self.config.pinned_preference_max_chars <= 0
+            ):
+                pinned_hits = ()
+                evidence.update(
+                    status="skipped",
+                    outputs=dict(
+                        reason="disabled" if self.config.pinned_preference_limit <= 0 or self.config.pinned_preference_max_chars <= 0 else "retriever_unavailable",
+                        selected=[],
+                    ),
+                )
+            else:
+                try:
+                    pinned_fn = self._experience_retriever.pinned_preferences
+                    kwargs = dict(
+                        limit=self.config.pinned_preference_limit,
+                        max_chars=self.config.pinned_preference_max_chars,
+                    )
+                    if "note" in inspect.signature(pinned_fn).parameters:
+                        kwargs["note"] = self.prompts.memory_preferences_note
+                    pinned_hits = pinned_fn(scope, **kwargs)
+                except Exception as exc:
+                    pinned_hits = ()
+                    evidence.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+                    diagnostics.append(MemoryDiagnostic(code="memory_pinned_failed", message=str(exc)))
+            for hit in pinned_hits:
+                pinned.append(
+                    ExperienceEntry(
+                        reference=hit.reference,
+                        match_reason=hit.match_reason,
+                        content=hit.content or hit.snippet,
+                        kind=hit.kind or "stable_preference",
+                        card_id=hit.card_id,
+                        revision=hit.revision,
+                    )
+                )
+            evidence["outputs"]["selected"] = [
+                dict(
+                    source_ref=entry.reference,
+                    source_version=str(entry.revision) if entry.card_id and entry.revision else None,
+                    content=entry.render(),
+                )
+                for entry in pinned
+            ]
+
+        pinned_ids = tuple(entry.card_id for entry in pinned if entry.card_id)
         selected = []
         with trace_operation("memory.recall", inputs=dict(query=query, limit=self._experience_limit)) as evidence:
             if self._experience_retriever is None or not query.strip():
@@ -71,10 +129,18 @@ class MemoryContextLoader:
             else:
                 try:
                     if hasattr(self._experience_retriever, "recall_with_trace"):
-                        hits, candidates, terms = self._experience_retriever.recall_with_trace(scope, query, limit=self._experience_limit)
+                        recall_fn = self._experience_retriever.recall_with_trace
+                        kwargs = dict(limit=self._experience_limit)
+                        if "exclude_card_ids" in inspect.signature(recall_fn).parameters:
+                            kwargs["exclude_card_ids"] = pinned_ids
+                        hits, candidates, terms = recall_fn(scope, query, **kwargs)
                     else:
                         from .retrieval_terms import _terms
-                        hits = self._experience_retriever.recall(scope, query, limit=self._experience_limit)
+                        recall_fn = self._experience_retriever.recall
+                        kwargs = dict(limit=self._experience_limit)
+                        if "exclude_card_ids" in inspect.signature(recall_fn).parameters:
+                            kwargs["exclude_card_ids"] = pinned_ids
+                        hits = recall_fn(scope, query, **kwargs)
                         candidates, terms = [], _terms(query)
                     evidence["outputs"] = dict(terms=list(terms), candidates=[dict(c,
                         source_ref="card:" + c["card_id"], source_version=str(c["revision"])) for c in candidates])
@@ -84,11 +150,11 @@ class MemoryContextLoader:
                     diagnostics.append(MemoryDiagnostic(code="memory_recall_failed", message=str(exc)))
             for hit in hits:
                 entry = ExperienceEntry(reference=hit.reference, match_reason=hit.match_reason, content=hit.content or hit.snippet,
-                    card_id=hit.card_id, revision=hit.revision)
+                    kind=hit.kind or "reusable_experience", card_id=hit.card_id, revision=hit.revision)
                 selected.append(entry)
             versions = {entry.reference: str(entry.revision) for entry in selected if entry.card_id and entry.revision}
             evidence["outputs"]["selected"] = [dict(source_ref=entry.reference,
                 source_version=versions.get(entry.reference), content=entry.render()) for entry in selected]
         return MemorySnapshot(scope=scope, session_id=session_id, documents=tuple(loaded),
-            experience_entries=tuple(selected), built_at=self._clock(),
+            pinned_preferences=tuple(pinned), experience_entries=tuple(selected), built_at=self._clock(),
             diagnostics=tuple(diagnostics), prompts=self.prompts)

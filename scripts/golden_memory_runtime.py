@@ -285,11 +285,10 @@ def bootstrap_checkpoint(storage, scope: IdentityScope, rows: Sequence[dict], *,
 
 
 def rank_case_cards(storage, scope: IdentityScope, question: str, as_of_ms: int) -> tuple[RankedCardItem, ...]:
-    """复用正式四类卡片关键词检索，只返回正相关卡，排序一次后供各档取前缀。"""
-    retriever = MemoryRetriever(storage.db, now_ms=lambda: as_of_ms)
-    config = MemoryExperienceConfig()
+    """复用生产四类卡片召回、常驻去重与排序，只返回正相关 active 卡，供各档取前缀。"""
+    retriever = MemoryRetriever(storage.db, now_ms=lambda: as_of_ms, memory_jobs=storage.memory_jobs)
     ranked, seen = [], set()
-    for hit in retriever.rank_cards(scope, question):
+    for hit in retriever.recall(scope, question, limit=10_000):
         identity = hit.card_id or hit.reference.partition(":")[2]
         if identity in seen or hit.score <= 0:
             continue
@@ -301,20 +300,9 @@ def rank_case_cards(storage, scope: IdentityScope, question: str, as_of_ms: int)
         seen.add(identity)
         if card.status.value != "active":
             continue
-        score = hit.score
-        if card.kind is UserCardKind.REUSABLE_EXPERIENCE:
-            maturity = (card.helpful_count-card.harmful_count)/(card.helpful_count+card.harmful_count+config.maturity_prior)
-            score *= 1 + config.maturity_weight*maturity
-            with storage.db.read() as conn:
-                unused = storage.memory_jobs.unused_count(card,conn=conn)
-            if unused >= config.unused_threshold and not card.helpful_count:
-                score *= config.unused_weight
         ranked.append(RankedCardItem(len(ranked) + 1, identity, card.revision, card.kind.value,
-            score, hit.matched_keywords, hashlib.sha256(_json(card.payload).encode()).hexdigest(), render_card(card), card))
-    ranked.sort(key=lambda item: (-item.score,item.card.used_count,
-        -(item.card.updated_at.timestamp() if item.card.updated_at else 0),item.card_id))
-    return tuple(RankedCardItem(index,item.card_id,item.card_revision,item.kind,item.score,
-        item.matched_keywords,item.content_hash,item.rendered_content,item.card) for index,item in enumerate(ranked,1))
+            hit.score, hit.matched_keywords, hashlib.sha256(_json(card.payload).encode()).hexdigest(), render_card(card), card))
+    return tuple(ranked)
 
 
 class CardsSnapshot(MemorySnapshot):
@@ -342,7 +330,7 @@ def cards_snapshot(selected_cards: Sequence[RankedCardItem], scope: IdentityScop
     return CardsSnapshot(scope=scope, session_id=session_id, built_at=time.time() if built_at is None else built_at,
         cards=selected,
         experience_entries=tuple(ExperienceEntry(card_id=item.card_id, revision=item.card_revision,
-            reference="card:"+item.card_id, match_reason="选中卡片",content=item.rendered_content) for item in selected
+            reference="card:"+item.card_id, match_reason="选中卡片", kind=item.kind, content=item.rendered_content) for item in selected
             if item.card.kind is UserCardKind.REUSABLE_EXPERIENCE))
 
 

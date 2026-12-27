@@ -49,7 +49,7 @@ class ExperienceOnlySnapshot(MemorySnapshot):
 
 def experience_snapshot(hits, scope, session_id):
     entries=[ExperienceEntry(reference=hit.reference,match_reason=hit.match_reason,content=hit.content or hit.snippet,
-                             card_id=hit.card_id,revision=hit.revision) for hit in hits]
+                             kind=hit.kind or "reusable_experience",card_id=hit.card_id,revision=hit.revision) for hit in hits]
     return ExperienceOnlySnapshot(scope=scope,session_id=session_id,built_at=time.time(),
         experience_entries=tuple(entries))
 

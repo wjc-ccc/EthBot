@@ -82,8 +82,24 @@ class MemoryRetrievalConfig(PolicyConfig):
     bm25_cache_size: PositiveInt = 8
     bm25_keyword_weight: PositiveFloat = 2.0
     bm25_body_weight: PositiveFloat = 1.0
+    rrf_k: PositiveInt = 60
+    rrf_candidate_limit: PositiveInt = 10
+    vector_min_similarity: float = 0.45
+    query_embedding_timeout_seconds: PositiveFloat = 3.0
     result_title_chars: PositiveInt = 120
     keyword_chars: PositiveInt = 80
     keyword_limit: PositiveInt = 8
     evidence_ref_chars: PositiveInt = 160
     evidence_ref_limit: PositiveInt = 5
+
+    @model_validator(mode="after")
+    def _validate_vector_threshold(self) -> "MemoryRetrievalConfig":
+        import math
+
+        if (
+            isinstance(self.vector_min_similarity, bool)
+            or not math.isfinite(self.vector_min_similarity)
+            or not -1.0 <= self.vector_min_similarity <= 1.0
+        ):
+            raise ValueError("vector_min_similarity 必须是 [-1, 1] 之间的有限实数")
+        return self

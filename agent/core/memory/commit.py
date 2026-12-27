@@ -37,11 +37,19 @@ class MemoryTurnCommitter:
                 model_key=exposure["model_key"], visible_content=exposure["card_content"],
                 first_iteration=context["first_iteration"], after_seq=context["after_seq"])
         if self.scheduler is not None:
-            self.scheduler.record_turn(conn, scope.storage_key, status=turn.status)
+            self.scheduler.record_turn(conn, scope.storage_key, session.session_id, status=turn.status)
         if turn.memory_run is not None:
             run = turn.memory_run.model_copy(update={"steps": (*turn.memory_run.steps, *changes)})
             put_run(conn, run, turn_ids=(turn.turn_id,), source_refs=("turn:" + turn.turn_id,))
 
     def on_session_reset(self, conn, session, *, scope):
         if self.scheduler is not None:
-            self.scheduler.flush_scope(conn, scope.storage_key, trigger_type="reset")
+            self.scheduler.flush_session(
+                conn,
+                scope.storage_key,
+                session.session_id,
+                trigger_type="reset",
+                allow_in_flight=True,
+                max_turns=self.scheduler.config.batch_turns,
+                drain_all=True,
+            )

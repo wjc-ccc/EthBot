@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT))
 from agent.types.memory.experience import experience_model_key
 from agent.core.memory.memory_batch_reviewer import MemoryBatchReviewer
 from agent.core.memory.memory_embedding_worker import MemoryEmbeddingWorker
-from agent.core.memory.memory_embedding import ArkEmbedding, cached_embedding
+from agent.core.memory.memory_embedding import build_embedding_from_env, cached_embedding
 from agent.core.memory.memory_extractor import MemoryExtractor
 from agent.core.memory.memory_review_worker import MemoryReviewWorker
 from agent.core.model.doubao import DoubaoModel
@@ -317,14 +317,15 @@ def run_case(
         raise RuntimeError("真实提取没有卡片，保留失败记录")
     embedding_status = vector.run_once(scope)
     cached = [
-        c for c in storage.memory.search(scope) if c.kind.value == "reusable_experience"
+        c for c in storage.memory.search(scope) if c.status.value == "active"
     ]
     cache_reused = (
-        all(cached_embedding(c, embedding.model) is not None for c in cached)
+        bool(cached)
+        and all(cached_embedding(c, embedding.model) is not None for c in cached)
         and not embedding_status.embedded
         and not embedding_status.errors
     )
-    retriever = MemoryRetriever(storage.db, memory_jobs=storage.memory_jobs)
+    retriever = MemoryRetriever(storage.db, memory_jobs=storage.memory_jobs, embedding=embedding)
     session = storage.sessions.get_or_create("answer", scope=scope)
     manuals = MarkdownDocuments(output / "manuals", storage.db)
     loader = MemoryContextLoader(
@@ -361,9 +362,10 @@ def run_case(
             j.status == "completed" for j in reflection_jobs
         )
     else:
-        checks["主动搜索"] = any(
-            t.tool_name == "memory_search" and t.ok for t in session.tool_calls
-        )
+        recalled_block = snapshot.render_experience() or ""
+        checks["自动召回最新卡"] = bool(snapshot.experience_entries) and "周四" in recalled_block and "周三18" not in recalled_block
+        search_hits = retriever.search(scope, question, source="card")
+        checks["主动搜索命中最新卡"] = any("周四" in (hit.snippet or "") for hit in search_hits)
         checks["更正已生效"] = "周三18" not in (answer.final_text or "")
     result = dict(
         case=name,
@@ -404,7 +406,7 @@ def main():
             "jev", calls, journal
         )
         clients = [embedding_http, judge_http]
-        embedding = ArkEmbedding.from_env(client=embedding_http)
+        embedding = build_embedding_from_env(client=embedding_http)
         judge = build_experience_judge()
         if embedding is None or judge is None:
             raise ValueError("向量或JEV服务未配置")

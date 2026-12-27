@@ -9,7 +9,7 @@ from agent.core.storage.sqlite.memory_store import (
 )
 from .memory_embedding import (
     cached_embedding,
-    experience_embedding_text,
+    card_embedding_text,
     validate_vector,
 )
 from agent.types.memory.experience import MemoryExperienceConfig
@@ -41,18 +41,21 @@ class MemoryEmbeddingWorker:
     def run_once(self, scope=None):
         if self.embedding is None or not self.config.enabled:
             return EmbeddingResultItem(skipped=1)
-        where = "kind='reusable_experience' AND status='active'"
+        where = "status='active'"
         args = []
         if scope is not None:
             where += " AND scope_key=?"
             args.append(scope.storage_key)
         with self.storage.db.read() as conn:
             cards = query_user_memories(
-                conn, where + " ORDER BY embedding_json IS NOT NULL,card_id", tuple(args)
+                conn, where + " ORDER BY embedding_json IS NOT NULL,scope_key,card_id", tuple(args)
             )
         batch = []
         keys = []
+        batch_scope = scope.storage_key if scope is not None else None
         for card in cards:
+            if batch_scope is not None and card.scope_key != batch_scope:
+                continue
             key = (
                 str(self.storage.db.path),
                 card.card_id,
@@ -66,11 +69,13 @@ class MemoryEmbeddingWorker:
                 or self.clock() < due
             ):
                 continue
-            text = experience_embedding_text(card)
+            text = card_embedding_text(card)
             with _LOCK:
                 if key in _INFLIGHT:
                     continue
                 _INFLIGHT.add(key)
+            if batch_scope is None:
+                batch_scope = card.scope_key
             batch.append((card, text))
             keys.append(key)
             if len(batch) >= self.config.embedding_batch_size:

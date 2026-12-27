@@ -93,7 +93,7 @@ class Agent:
             return result
         finally:
             if self.memory is not None:
-                self.memory.activity(state.scope, running=False)
+                self.memory.activity(state.scope, running=False, session_id=state.session.session_id)
 
     def _execute_turn(self, state: _TurnState, event: InboundEvent) -> TurnResult:
         """准备或执行异常也要生成结果，让本轮走同一条保存路径。"""
@@ -121,7 +121,7 @@ class Agent:
                                       started_at=started)
         memory_trace.bind(user_message.turn_id, user_message)
         if self.memory is not None:
-            self.memory.activity(scope, running=True)
+            self.memory.activity(scope, running=True, session_id=session.session_id)
         return _TurnState(session=session, scope=scope, session_key=session_key, user_message=user_message,
                           started=started, memory_trace=memory_trace)
 

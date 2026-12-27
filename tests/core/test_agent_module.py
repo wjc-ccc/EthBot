@@ -11,7 +11,7 @@ def test_freeze_failure_still_saves_one_user_message_and_releases_memory(session
     activity = []
 
     class Memory:
-        def activity(self, scope, *, running):
+        def activity(self, scope, *, running, session_id=None):
             activity.append(running)
 
         def freeze(self, scope, *, session_id, query):
@@ -37,7 +37,7 @@ def test_commit_failure_keeps_model_answer_and_does_not_notify(session_store):
     observed = []
 
     class Memory:
-        def activity(self, scope, *, running):
+        def activity(self, scope, *, running, session_id=None):
             observed.append(running)
 
         def freeze(self, scope, *, session_id, query):

@@ -19,7 +19,7 @@ class SqliteMemoryReviewCommitter:
         self.db = db
 
     @staticmethod
-    def _source_scope(conn, card, turn_ids):
+    def _source_scope(conn, card, turn_ids, *, session_id=None):
         for ref in card.source_refs:
             if ref.source_type not in ("message", "tool_call"):
                 raise IntegrityError("提取来源类型非法")
@@ -29,14 +29,19 @@ class SqliteMemoryReviewCommitter:
                 else ("tool_calls", "tool_call_id")
             )
             row = conn.execute(
-                "SELECT s.scope_key,x.turn_id FROM "
+                "SELECT s.scope_key,x.turn_id,x.session_id FROM "
                 + table
                 + " x JOIN sessions s USING(session_id) WHERE x."
                 + column
                 + "=?",
                 (ref.source_id,),
             ).fetchone()
-            if row is None or row[0] != card.scope_key or row[1] not in turn_ids:
+            if (
+                row is None
+                or row[0] != card.scope_key
+                or row[1] not in turn_ids
+                or (session_id is not None and row[2] != session_id)
+            ):
                 raise IntegrityError("提取来源不属于当前身份或固定批次")
 
     def commit(self, job, result, *, now=None):
@@ -90,7 +95,9 @@ class SqliteMemoryReviewCommitter:
                 item = proposal.user_item
                 if item.scope_key != job.scope_key:
                     raise IntegrityError("卡片身份与任务不一致")
-                self._source_scope(conn, item, job.input["turn_ids"])
+                self._source_scope(
+                    conn, item, job.input["turn_ids"], session_id=job.input.get("session_id")
+                )
                 target = proposal.update_target
                 reason = None
                 if target:
