@@ -1,18 +1,17 @@
 """可选、有界向量适配器；支持后台四类卡片向量化与在线短超时语义查询。"""
 from __future__ import annotations
 
-import logging
+import hashlib
 import math
 import os
 import time
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 import httpx
 from agent.types.memory.experience import MemoryExperienceConfig
 from agent.types.memory.categories import UserCardKind, UserCardStatus
-
-logger = logging.getLogger(__name__)
 
 _OPENCODE_HOST = "opencode.ai"
 _OPENCODE_GO_PREFIX = "/inference/go"
