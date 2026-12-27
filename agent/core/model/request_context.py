@@ -8,9 +8,34 @@ from copy import deepcopy
 import logging
 import threading
 import time
+from urllib.parse import urlsplit
+import uuid
 
 logger = logging.getLogger(__name__)
 _active_capture: ContextVar[dict | None] = ContextVar('model_request_context', default=None)
+
+USER_AGENT = "EthBot/1.0"
+_PROCESS_SESSION_ID = f"ethbot-{uuid.uuid4().hex[:12]}"
+model_session_id: ContextVar[str | None] = ContextVar("model_session_id", default=None)
+
+
+@contextmanager
+def model_session(session_id: str | None):
+    """绑定当前对话的稳定会话 ID，供需要会话路由/缓存的推理端点使用。"""
+    token = model_session_id.set(session_id or None)
+    try:
+        yield
+    finally:
+        model_session_id.reset(token)
+
+
+def provider_headers(base_url: str | None) -> dict[str, str]:
+    """构造规范的客户端请求头；OpenCode 端点额外附带稳定的 x-opencode-session。"""
+    headers = {"User-Agent": USER_AGENT}
+    host = (urlsplit(base_url or "").hostname or "").lower()
+    if host == "opencode.ai" or host.endswith(".opencode.ai"):
+        headers["x-opencode-session"] = model_session_id.get() or _PROCESS_SESSION_ID
+    return headers
 
 
 def record_provider_request(payload: dict, *, format: str) -> None:

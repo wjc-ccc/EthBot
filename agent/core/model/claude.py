@@ -22,7 +22,7 @@ import httpx
 
 from agent.core.model.baseStructure import BaseModel
 from agent.core.model.call_options import structured_call_options
-from agent.core.model.request_context import record_provider_request
+from agent.core.model.request_context import provider_headers, record_provider_request
 from agent.types.model import ModelResponse, ToolCallRequest
 from ..provider import ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, DEEPSEEK_API_KEY, MODEL
 
@@ -195,6 +195,7 @@ class ClaudeModel(BaseModel):
         resp = httpx.post(
             f"{self.base_url}/v1/messages",
             headers={
+                **provider_headers(self.base_url),
                 "x-api-key": self.api_key or "",
                 "anthropic-version": _ANTHROPIC_VERSION,
                 "content-type": "application/json",

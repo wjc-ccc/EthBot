@@ -17,7 +17,7 @@ from agent.types.model import ModelConfig
 
 from agent.core.model.baseStructure import BaseModel
 from agent.core.model.call_options import structured_call_options
-from agent.core.model.request_context import record_provider_request
+from agent.core.model.request_context import USER_AGENT, provider_headers, record_provider_request
 from agent.types.model import ModelResponse, ToolCallRequest
 from ..provider import DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL, MODEL
 
@@ -30,7 +30,14 @@ class DeepSeekModel(BaseModel):
     def __init__(self, model_name: str | None = None, *, config: ModelConfig | None = None):
         super().__init__()
         self.config = config or ModelConfig()
-        self.client = OpenAI(api_key=DEEPSEEK_API_KEY, base_url=DEEPSEEK_BASE_URL, timeout=self.config.openai_timeout_seconds, max_retries=self.config.openai_max_retries)
+        self.base_url = DEEPSEEK_BASE_URL
+        self.client = OpenAI(
+            api_key=DEEPSEEK_API_KEY,
+            base_url=self.base_url,
+            timeout=self.config.openai_timeout_seconds,
+            max_retries=self.config.openai_max_retries,
+            default_headers={"User-Agent": USER_AGENT},
+        )
         self.model_name = model_name or MODEL
 
     def chat(self, messages: list[dict], tools: list[dict] | None = None, **kwargs: Any) -> ModelResponse:
@@ -43,10 +50,14 @@ class DeepSeekModel(BaseModel):
             extra.update(caller_extra)
         if extra:
             params["extra_body"] = extra
+        headers = provider_headers(self.base_url)
+        caller_headers = kwargs.pop("extra_headers", None)
+        if isinstance(caller_headers, dict):
+            headers.update(caller_headers)
         params.update(kwargs)
 
         record_provider_request(params, format='openai_chat_completions')
-        response = self.client.chat.completions.create(**params)
+        response = self.client.chat.completions.create(**params, extra_headers=headers)
         choice = response.choices[0]
         message = choice.message
 
