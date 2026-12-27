@@ -24,7 +24,7 @@ const json = (value: unknown) => JSON.stringify(value, null, 2)
 const label = (value: unknown) => value == null ? '—' : typeof value === 'object' ? json(value) : String(value)
 const shorten = (value: string, max = 180) => value.length > max ? value.slice(0, max) + '…' : value
 const state = (step: MemoryStep) => ({ succeeded: '成功', loaded: '已加载', failed: '失败', skipped: '已跳过', running: '执行中', interrupted: '已中断' } as Data)[step.status] as string || step.status
-const reasons: Record<string, string> = { no_keyword_match: '没有匹配词', recall_disabled: '卡片未启用', limit: '超出选择数量', pagination: '不在本次返回范围', empty_content: '空内容', empty_query: '查询为空', retriever_unavailable: '召回不可用' }
+const reasons: Record<string, string> = { no_keyword_match: '没有匹配词', no_match: '未命中', pinned: '已常驻偏好', vector_below_threshold: '向量相似度低于阈值', recall_disabled: '卡片未启用', limit: '超出选择数量', pagination: '不在本次返回范围', empty_content: '空内容', empty_query: '查询为空', retriever_unavailable: '召回不可用' }
 const reason = (value: unknown) => reasons[String(value)] || text(value)
 
 /** 仅移除已知卡片渲染器的固定包装，原文单独保留，不改写记录。 */
@@ -204,7 +204,7 @@ export function buildMemoryPresentation(detail: MemoryTraceDetail): MemoryPresen
   }
   const operations = roots.map(step => operation(step, true))
   for (const commit of commits.filter(step => !linked.has(step.step_id))) operations.push(operation(commit, false))
-  for (const step of steps.filter(step => !rootTool(step) && !['memory.freeze', 'markdown.read', 'memory.recall', 'model.request', 'memory.edit_commit'].includes(step.name) && !roots.includes(step))) operations.push(operation(step, false))
+  for (const step of steps.filter(step => !rootTool(step) && !['memory.freeze', 'markdown.read', 'memory.pinned_preferences', 'memory.recall', 'model.request', 'memory.edit_commit'].includes(step.name) && !roots.includes(step))) operations.push(operation(step, false))
   operations.sort((a, b) => (byId.get(a.key)?.started_at || 0) - (byId.get(b.key)?.started_at || 0))
   evidence.set('run', { key: 'run', kind: 'run', title: '本轮运行信息', subtitle: detail.trace.turn_id,
     fields: detail.trace as unknown as Data, content: '', original: json(detail), technical: detail, tabs: ['reading', 'raw'], notices: [] })
@@ -216,5 +216,5 @@ export function buildMemoryPresentation(detail: MemoryTraceDetail): MemoryPresen
   const pending = operations.filter(operation => operation.requestedWrite && !operation.confirmed).length
   const changeSummary = confirmed ? `记录到 ${confirmed} 处已生效修改${pending ? `，另有 ${pending} 次修改请求未确认提交` : ''}。` : pending ? `未记录到已提交修改；${pending} 次修改请求未确认提交。` : '未记录到修改。'
   const notices = [...new Set(detail.runs.map(run => run.error).filter((error): error is string => Boolean(error)))].map(value => shorten(value))
-  return { summary: `加载了 ${detail.summary.document_count} 份文档，从 ${detail.summary.candidate_count} 张经验中选中 ${detail.summary.selected_count} 张。`, toolsSummary, changeSummary, documents, recalls, operations, evidence, notices }
+  return { summary: `加载了 ${detail.summary.document_count} 份文档，从 ${detail.summary.candidate_count} 张卡片中选中 ${detail.summary.selected_count} 张。`, toolsSummary, changeSummary, documents, recalls, operations, evidence, notices }
 }

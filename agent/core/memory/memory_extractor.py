@@ -75,6 +75,10 @@ class MemoryExtractor:
             raise ValueError("提炼批次必须包含对应的轮次与会话")
         if any(turn.status != "completed" for turn in turns):
             raise ValueError("只能提炼正常完成的轮次")
+        if any(turn.session_id != session.session_id for turn, session in zip(turns, sessions)):
+            raise ValueError("轮次与传入会话不一致")
+        if len({turn.session_id for turn in turns}) > 1:
+            raise ValueError("提取批次不能跨会话")
         if any(session.scope_key != sessions[0].scope_key for session in sessions):
             raise ValueError("批次不能跨用户 scope")
         if self._model is None:
@@ -135,6 +139,9 @@ class MemoryExtractor:
                     ],
                 }
             )
+        background = _readonly_background(
+            turns, sessions[0], self._memory_store, config=self.config
+        )
         cards = _existing_card_views(
             self._memory_store, scope_of(sessions[-1]), [s["user_text"] for s in sources], config=self.config, retrieval_config=self.retrieval_config
         )
@@ -148,10 +155,10 @@ class MemoryExtractor:
         for group in groups:
             messages = [
                 {"role": "system", "content": self.prompts.render_memory_extraction(max_keywords=self.validation_config.max_keywords)},
-                {"role": "user", "content": render_memory_input(group, cards)},
+                {"role": "user", "content": render_memory_input(group, cards, background=background)},
             ]
             from .memory_trace import trace_operation
-            with trace_operation("memory.extract_group", inputs=dict(sources=group, existing_cards=cards),
+            with trace_operation("memory.extract_group", inputs=dict(sources=group, existing_cards=cards, background=list(background)),
                     turn_ids=tuple(dict.fromkeys(source["turn_id"] for source in group))) as evidence:
                 body = self._request(messages, calls)
                 evidence["outputs"] = body
@@ -287,6 +294,85 @@ class MemoryExtractor:
                 "模型输出必须是 cards/skipped JSON 对象", model_calls=calls, raw_response=raw
             )
         return body
+
+
+def _readonly_background(turns, session, memory_store, *, config: MemoryExtractionConfig):
+    """按 sequence_no 取首个新轮次之前同会话最近已完成轮次的纯文本，不进入证据来源。"""
+    if config.background_turns <= 0 or config.background_max_chars <= 0:
+        return ()
+    prior_specs: list[tuple[str, str]] = []
+    db = getattr(memory_store, "db", None)
+    if db is not None:
+        with db.read() as conn:
+            seq_values = [t.sequence_no for t in turns if getattr(t, "sequence_no", None) is not None]
+            if seq_values:
+                min_seq = min(seq_values)
+            else:
+                marks = ",".join("?" for _ in turns)
+                row = conn.execute(
+                    f"SELECT MIN(sequence_no) FROM turns WHERE session_id=? AND turn_id IN ({marks})",
+                    (session.session_id, *(t.turn_id for t in turns)),
+                ).fetchone()
+                min_seq = row[0] if row else None
+            if min_seq is not None:
+                rows = conn.execute(
+                    "SELECT turn_id, user_message_id FROM turns "
+                    "WHERE session_id=? AND status='completed' AND sequence_no<? "
+                    "ORDER BY sequence_no DESC LIMIT ?",
+                    (session.session_id, min_seq, config.background_turns),
+                ).fetchall()
+                prior_specs = [(r[0], r[1]) for r in reversed(rows)]
+    if not prior_specs:
+        return ()
+
+    raw_items: list[dict[str, str]] = []
+    for turn_id, user_message_id in prior_specs:
+        user_msg = next(
+            (
+                m
+                for m in session.messages
+                if m.message_id == user_message_id
+                and m.turn_id == turn_id
+                and m.role == "user"
+                and m.source_type != "system_injected"
+                and m.status != "failed"
+            ),
+            None,
+        )
+        assistant_parts = [
+            m.content_text
+            for m in session.messages
+            if m.turn_id == turn_id
+            and m.role == "assistant"
+            and m.status != "failed"
+            and m.source_type not in {"system_injected", "failed_turn_partial", "gateway_generated"}
+            and (m.content_text or "").strip()
+        ]
+        user_text = (user_msg.content_text or "").strip() if user_msg is not None else ""
+        assistant_text = "\n".join(assistant_parts).strip()
+        if user_text or assistant_text:
+            raw_items.append({"user": user_text, "assistant": assistant_text})
+
+    # 总计最多 background_max_chars 字符，优先保留最近内容
+    budget = config.background_max_chars
+    kept_reversed: list[dict[str, str]] = []
+    for item in reversed(raw_items):
+        if budget <= 0:
+            break
+        u_text, a_text = item["user"], item["assistant"]
+        if len(u_text) + len(a_text) <= budget:
+            kept_reversed.append({"user": u_text, "assistant": a_text})
+            budget -= len(u_text) + len(a_text)
+        else:
+            # 优先保较近的 assistant，再分给 user 尾部
+            keep_a = a_text[-budget:] if a_text else ""
+            rem = budget - len(keep_a)
+            keep_u = u_text[-rem:] if (u_text and rem > 0) else ""
+            if keep_u or keep_a:
+                kept_reversed.append({"user": keep_u, "assistant": keep_a})
+            budget = 0
+            break
+    return tuple(reversed(kept_reversed))
 
 
 def _prompt_groups(sources, cards, *, config: MemoryExtractionConfig | None = None):

@@ -1,27 +1,67 @@
-"""后台卡片维护使用的可选、有界向量适配器，不参与在线召回。"""
+"""可选、有界向量适配器；支持后台四类卡片向量化与在线短超时语义查询。"""
 from __future__ import annotations
 
-import hashlib
-import json
+import logging
 import math
 import os
 import time
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 import httpx
 from agent.types.memory.experience import MemoryExperienceConfig
-
 from agent.types.memory.categories import UserCardKind, UserCardStatus
+
+logger = logging.getLogger(__name__)
+
+_OPENCODE_HOST = "opencode.ai"
+_OPENCODE_GO_PREFIX = "/inference/go"
+_OPENCODE_EMBEDDING_PATHS = frozenset({"/inference/go/openai/v1", "/inference/go/openai/v1/embeddings"})
+_MAIN_PROVIDER_ENV_PAIRS = (
+    ("DEEPSEEK_BASE_URL", "DEEPSEEK_API_KEY"),
+    ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY"),
+    ("DOUBAO_BASE_URL", "DOUBAO_API_KEY"),
+)
 
 
 class MemoryEmbeddingError(ValueError):
-    """向量服务不可用或数据无效时，由维护层记录后继续主流程。"""
+    """向量服务不可用或数据无效时，由维护层或检索层记录后降级继续主流程。"""
 
 
-def experience_embedding_text(card) -> str:
-    return json.dumps(card.payload,ensure_ascii=False,sort_keys=True,separators=(',',':'))
+def card_embedding_text(card) -> str:
+    """按卡片类别与 payload 生成可读向量文本，仅依赖 kind 与 payload，与缓存失效条件一致。"""
+    from .experience_rendering import experience_content
+
+    if card.kind is UserCardKind.REUSABLE_EXPERIENCE:
+        lines = []
+        subject = card.payload.get("subject")
+        if subject:
+            lines.append(f"项目：{subject}")
+        lines.append(experience_content(card.payload))
+        outcome_status = card.payload.get("outcome_status")
+        if outcome_status:
+            lines.append(f"结果状态：{outcome_status}")
+        return "\n".join(lines)
+    return "\n".join(
+        (
+            f"类别：{card.kind.value}",
+            f"对象：{card.payload.get('subject', '')}",
+            f"属性：{card.payload.get('attribute', '')}",
+            f"内容：{card.payload.get('content', '')}",
+        )
+    )
+
+
+def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
+    if len(a) != len(b) or not a:
+        raise MemoryEmbeddingError("embedding dimension mismatch")
+    dot = sum(x * y for x, y in zip(a, b))
+    norm_a = math.hypot(*a)
+    norm_b = math.hypot(*b)
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    value = dot / (norm_a * norm_b)
+    return max(-1.0, min(1.0, value))
 
 
 def validate_vector(value, *, dimensions: int | None = None, max_dimensions: int | None = None) -> tuple[float, ...]:
@@ -114,14 +154,19 @@ class OpenAIEmbedding:
         return texts
 
     def _request(self, payload):
+        from agent.core.model.request_context import provider_headers
+
         sender = self._client or httpx
         started = time.time()
         body, error = None, None
+        headers = {**provider_headers(self.endpoint), "Authorization": "Bearer " + self._api_key}
         try:
-            response = sender.post(self.endpoint,
-                                   headers={"Authorization": "Bearer " + self._api_key},
-                                   json=payload,
-                                   timeout=self.timeout_seconds)
+            response = sender.post(
+                self.endpoint,
+                headers=headers,
+                json=payload,
+                timeout=self.timeout_seconds,
+            )
             body = response.json()
             response.raise_for_status()
             return body
@@ -160,6 +205,104 @@ class ArkEmbedding(OpenAIEmbedding):
             vectors.append(vector)
         self.dimensions = dimensions
         return tuple(vectors)
+
+
+def _parse_clean_url(raw: str):
+    value = raw.strip()
+    if not value:
+        return None
+    parsed = urlsplit(value)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    path = parsed.path or ""
+    lowered_path = path.lower()
+    if ".." in path or "\\" in path or "%2e" in lowered_path or "//" in path:
+        return None
+    return parsed.scheme.lower(), parsed.hostname.lower(), port, path.rstrip("/")
+
+
+def _is_ark_endpoint(scheme: str, host: str, port: int | None, path: str) -> bool:
+    if scheme != "https" or port not in (None, 443):
+        return False
+    if not (host == "volces.com" or host.endswith(".volces.com")):
+        return False
+    return path == "/api/plan" or path.startswith("/api/plan/")
+
+
+def _is_opencode_go_origin(scheme: str, host: str, port: int | None, path: str) -> bool:
+    return (
+        scheme == "https"
+        and host == _OPENCODE_HOST
+        and port in (None, 443)
+        and (path == _OPENCODE_GO_PREFIX or path.startswith(_OPENCODE_GO_PREFIX + "/"))
+    )
+
+
+def _is_opencode_go_embedding(scheme: str, host: str, port: int | None, path: str) -> bool:
+    return (
+        scheme == "https"
+        and host == _OPENCODE_HOST
+        and port in (None, 443)
+        and path in _OPENCODE_EMBEDDING_PATHS
+    )
+
+
+def build_embedding_from_env(
+    *,
+    config: MemoryExperienceConfig | None = None,
+    environ: Mapping[str, str] | None = None,
+    client=None,
+    timeout_seconds: float | None = None,
+):
+    """按严格解析后的端点与凭据构造向量客户端；缺项返回 None，密钥冲突抛出异常。"""
+    env = os.environ if environ is None else environ
+    base_url = env.get("MEMORY_EMBEDDING_BASE_URL", "").strip()
+    model = env.get("MEMORY_EMBEDDING_MODEL", "").strip()
+    if not base_url or not model:
+        return None
+    parsed = _parse_clean_url(base_url)
+    if parsed is None:
+        return None
+    scheme, host, port, path = parsed
+    api_key = env.get("MEMORY_EMBEDDING_API_KEY", "").strip()
+    if not api_key and _is_opencode_go_embedding(scheme, host, port, path):
+        reused_keys: set[str] = set()
+        for url_var, key_var in _MAIN_PROVIDER_ENV_PAIRS:
+            candidate_url = env.get(url_var, "").strip()
+            candidate_key = env.get(key_var, "").strip()
+            if not candidate_url or not candidate_key:
+                continue
+            candidate_parsed = _parse_clean_url(candidate_url)
+            if candidate_parsed is not None and _is_opencode_go_origin(*candidate_parsed):
+                reused_keys.add(candidate_key)
+        if len(reused_keys) > 1:
+            raise MemoryEmbeddingError(
+                "conflicting OpenCode Go API keys; set MEMORY_EMBEDDING_API_KEY explicitly"
+            )
+        if len(reused_keys) == 1:
+            api_key = next(iter(reused_keys))
+    if not api_key:
+        return None
+    cls = ArkEmbedding if _is_ark_endpoint(scheme, host, port, path) else OpenAIEmbedding
+    return cls(
+        base_url,
+        api_key,
+        model,
+        config=config,
+        client=client,
+        timeout_seconds=timeout_seconds,
+    )
 
 
 def cached_embedding(card,model,*,dimensions=None):

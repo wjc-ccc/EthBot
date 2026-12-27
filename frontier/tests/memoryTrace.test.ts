@@ -50,7 +50,7 @@ test('Details opens a short narrative, while public fields retain Perception nam
     host.querySelector<HTMLButtonElement>('.detail-link')!.click()
     await vi.waitFor(() => expect(document.querySelector('.run-summary')).toBeTruthy())
     const note = document.querySelector('.reading-document')!
-    expect(note.textContent).toContain('加载了 2 份文档，从 3 张经验中选中 1 张')
+    expect(note.textContent).toContain('加载了 2 份文档，从 3 张卡片中选中 1 张')
     expect(note.textContent).toContain('读取个人手册1次、搜索记忆2次')
     expect(note.textContent).toContain('未记录到修改')
     expect([...note.querySelectorAll('.narrative-section > h2')].map(node => node.textContent)).toEqual(['自动加载', '经验自动召回', '工具操作'])

@@ -14,12 +14,8 @@ from agent.types.prompt import PromptConfig
 # 关联：MemoryContextLoader 创建快照，PerceptionBuilder 调用 render。
 
 def _sanitize(text: str) -> str:
-    return (
-        text.replace("<memory-context", "&lt;memory-context")
-        .replace("</memory-context>", "&lt;/memory-context&gt;")
-        .replace("<memory-layer", "&lt;memory-layer")
-        .replace("</memory-layer>", "&lt;/memory-layer&gt;")
-    )
+    from agent.core.memory.experience_rendering import sanitize_memory_tags
+    return sanitize_memory_tags(text)
 
 
 class MemoryDiagnostic(BaseModel):
@@ -32,13 +28,14 @@ class MemoryDiagnostic(BaseModel):
 
 
 class ExperienceEntry(BaseModel):
-    """选入本轮经验段的一条命中；没有卡片版本的命中也会渲染。"""
+    """选入本轮注入段的一条命中；没有卡片版本的命中也会渲染。"""
 
     model_config = ConfigDict(frozen=True)
 
     reference: str
     match_reason: str
     content: str
+    kind: str
     card_id: str | None = None
     revision: int | None = None
 
@@ -80,6 +77,7 @@ class MemorySnapshot(BaseModel):
     built_at: float
     diagnostics: tuple[MemoryDiagnostic, ...] = ()
     documents: tuple[LoadedDocument, ...] = ()
+    pinned_preferences: tuple[ExperienceEntry, ...] = ()
     experience_entries: tuple[ExperienceEntry, ...] = ()
     trace_steps: tuple[MemoryStep, ...] = Field(default=(), exclude=True)
     prompts: PromptConfig = Field(default_factory=PromptConfig, exclude=True)
@@ -89,19 +87,37 @@ class MemorySnapshot(BaseModel):
             document.book.layer.value, escape(document.source, quote=True), _sanitize(document.book.content)))
             for document in self.documents if document.book.content.strip())
 
+    def render_pinned_preferences(self) -> str | None:
+        from agent.core.memory.experience_rendering import preferences_block
+        if not self.pinned_preferences:
+            return None
+        return preferences_block(
+            [entry.render() for entry in self.pinned_preferences],
+            note=self.prompts.memory_preferences_note,
+        )
+
     def render_manual(self) -> str:
         sections = [text for _, text in self.document_sections()]
+        pinned = self.render_pinned_preferences()
+        if pinned:
+            sections.append(pinned)
         prompt = "<memory-context>\n" + self.prompts.memory_context_note
         if sections:
             prompt += "\n\n" + "\n\n".join(sections)
         return prompt + "\n</memory-context>"
 
     def render_experience(self) -> str | None:
-        from agent.core.memory.experience_rendering import experience_block
+        from agent.core.memory.experience_rendering import experience_block, facts_block
         if not self.experience_entries:
             return None
-        return experience_block([entry.render() for entry in self.experience_entries],
-                                note=self.prompts.memory_experience_note)
+        facts = [entry.render() for entry in self.experience_entries if entry.kind != "reusable_experience"]
+        experiences = [entry.render() for entry in self.experience_entries if entry.kind == "reusable_experience"]
+        blocks = []
+        if facts:
+            blocks.append(facts_block(facts, note=self.prompts.memory_facts_note))
+        if experiences:
+            blocks.append(experience_block(experiences, note=self.prompts.memory_experience_note))
+        return "\n\n".join(blocks) if blocks else None
 
     def render(self) -> tuple[ContextBlock, ...]:
         """手册作为固定上下文；轮次经验由 Loop 写入带来源标记的会话消息。"""

@@ -96,9 +96,20 @@ class MemoryReviewWorker:
                     raise LookupError("提取来源缺失")
                 if any(session.scope_key != job.scope_key for session in sessions):
                     raise ValueError("提取来源跨身份")
+                job_session_id = job.input.get("session_id")
+                if job_session_id is not None and (
+                    any(turn.session_id != job_session_id for turn in turns)
+                    or any(session.session_id != job_session_id for session in sessions)
+                ):
+                    raise ValueError("提取来源跨会话")
+                if len({turn.session_id for turn in turns}) > 1:
+                    raise ValueError("提取来源包含多个会话")
                 with recorder.activate():
                     result = self._reviewer.review_batch(turns, sessions)
                 self._committer.commit(job, result, now=int(self._clock() * 1000))
+                self._storage.review_scheduler.flush_backlog(
+                    scope_key=job.scope_key, session_id=job_session_id
+                )
             except Exception as exc:
                 try:
                     jobs.fail(

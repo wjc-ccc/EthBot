@@ -2,15 +2,19 @@
 from __future__ import annotations
 import hashlib
 import json
+import logging
 import re
 from pathlib import Path
 from typing import Callable, Iterable
+from agent.types.memory.categories import UserCardKind
 from agent.types.memory.items import UserMemoryItem
 from agent.types.memory.scope import IdentityScope, is_identity_scope, is_personal_scope
 from agent.types.memory.layers import MemoryLayer
 from agent.types.memory.retrieval import MemoryReadPage, MemorySearchHit
 from agent.types.memory.document import MemoryManualError
-from agent.core.memory.experience_rendering import card_text,card_maturity,card_references
+from agent.core.memory.experience_rendering import card_text, card_maturity, card_references, experience_entry, preferences_block
+from agent.core.memory.memory_embedding import cached_embedding, cosine_similarity
+from agent.types.prompt import PromptConfig
 from agent.types.memory.context_loader import MemoryContextConfig
 from agent.types.memory.experience import MemoryExperienceConfig
 from agent.core.storage.sqlite.markdown_documents import MarkdownDocuments
@@ -21,6 +25,8 @@ from agent.types.memory.retrieval import MemoryRetrievalConfig
 from .memory_jobs import SqliteMemoryJobs
 from .document_registry import DOCUMENT_TYPES, DOCUMENT_LAYERS
 
+logger = logging.getLogger(__name__)
+
 
 class MemoryRetriever:
     """只读检索；每次操作都由调用方提供可信的 IdentityScope。"""
@@ -29,10 +35,12 @@ class MemoryRetriever:
                  allowed_document_paths: Iterable[str | Path] = (), documents: MarkdownDocuments | None = None,
                  now_ms: Callable[[], int] | None = None,
                  experience_config: MemoryExperienceConfig | None = None, memory_jobs=None,
-                 config: MemoryRetrievalConfig | None = None, context_config: MemoryContextConfig | None = None) -> None:
+                 config: MemoryRetrievalConfig | None = None, context_config: MemoryContextConfig | None = None,
+                 embedding=None) -> None:
         self.config = config or MemoryRetrievalConfig()
         self.context_config = context_config or MemoryContextConfig()
         self._index = MemoryBM25(config=self.config)
+        self._embedding = embedding
         self.db = database
         self._clock = now_ms
         self._jobs=memory_jobs or SqliteMemoryJobs(database,config=experience_config)
@@ -42,58 +50,295 @@ class MemoryRetriever:
         self._documents = documents or MarkdownDocuments(self.document_root or Path.cwd(), database,
             policy_paths=self.allowed_document_paths, project_paths=self.allowed_document_paths)
 
-    def recall(self, scope: IdentityScope, query: str, *, limit: int | None = None) -> tuple[MemorySearchHit, ...]:
-        limit = self.context_config.experience_limit if limit is None else limit
-        return self._recall(scope, query, limit=limit)[0]
+    def pinned_preferences(
+        self,
+        scope: IdentityScope,
+        *,
+        limit: int | None = None,
+        max_chars: int | None = None,
+        note: str | None = None,
+    ) -> tuple[MemorySearchHit, ...]:
+        """选择当前个人身份下的全局稳定偏好（仅 active 且 subject 为 user/assistant）。"""
+        self._require_scope(scope)
+        limit = self.context_config.pinned_preference_limit if limit is None else limit
+        max_chars = self.context_config.pinned_preference_max_chars if max_chars is None else max_chars
+        if not is_personal_scope(scope) or limit <= 0 or max_chars <= 0:
+            return ()
+        from .memory_store import query_user_memories
 
-    def explain_recall(self, scope: IdentityScope, query: str, *, limit: int | None = None) -> dict:
+        where = (
+            "scope_key=? AND kind='stable_preference' AND status='active' "
+            "AND json_extract(payload_json, '$.subject') IN ('user', 'assistant') "
+            "ORDER BY updated_at DESC, card_id ASC"
+        )
+        with self.db.read() as conn:
+            candidates = query_user_memories(conn, where, (scope.storage_key,))
+        block_note = PromptConfig().memory_preferences_note if note is None else note
+        selected_hits: list[MemorySearchHit] = []
+        rendered_entries: list[str] = []
+        for card in candidates:
+            if len(selected_hits) >= limit:
+                break
+            content = self._experience_text(card)
+            reason = "常驻全局偏好"
+            entry_text = experience_entry("card:" + card.card_id, reason, content)
+            trial_block = preferences_block([*rendered_entries, entry_text], note=block_note)
+            if len(trial_block) > max_chars:
+                continue
+            rendered_entries.append(entry_text)
+            selected_hits.append(
+                self._card_hit(card, score=1.0, query="", content=content, reason=reason)
+            )
+        return tuple(selected_hits)
+
+    def recall(
+        self,
+        scope: IdentityScope,
+        query: str,
+        *,
+        limit: int | None = None,
+        exclude_card_ids: Iterable[str] | None = None,
+    ) -> tuple[MemorySearchHit, ...]:
+        limit = self.context_config.experience_limit if limit is None else limit
+        return self._recall(scope, query, limit=limit, exclude_card_ids=exclude_card_ids)[0]
+
+    def explain_recall(
+        self,
+        scope: IdentityScope,
+        query: str,
+        *,
+        limit: int | None = None,
+        exclude_card_ids: Iterable[str] | None = None,
+    ) -> dict:
         """只读返回同一正式召回路径的计分与排除原因，不创建曝光或修改计数。"""
         limit = self.context_config.experience_limit if limit is None else limit
-        hits, candidates = self._recall(scope, query, limit=limit)
+        hits, candidates = self._recall(scope, query, limit=limit, exclude_card_ids=exclude_card_ids)
         return {"query": query, "requested_k": limit, "actual_k": len(hits),
                 "effective_limit": max(limit, 0),
                 "selected_ids": [hit.card_id for hit in hits], "candidates": candidates}
 
-    def recall_with_trace(self, scope, query, *, limit=None):
+    def recall_with_trace(self, scope, query, *, limit=None, exclude_card_ids=None):
         limit = self.context_config.experience_limit if limit is None else limit
-        hits, candidates = self._recall(scope, query, limit=limit)
+        hits, candidates = self._recall(scope, query, limit=limit, exclude_card_ids=exclude_card_ids)
         return hits, candidates, _terms(query, config=self.config)
 
-    def _recall(self,scope,query,*,limit):
+    def _rank_hybrid(self, cards, query: str, *, candidate_limit: int | None = None) -> tuple[list[tuple[UserMemoryItem, dict]], dict[str, float]]:
+        """共享 BM25 + Embedding RRF 混合排序；无合格向量或失败时平滑降级完整 BM25。"""
+        if not cards or not query.strip():
+            return [], {}
+        requested = {c.payload.get("subject") for c in cards if _entity_match(c, query)}
+
+        def _subject_allowed(card) -> bool:
+            if not requested:
+                return True
+            subject = card.payload.get("subject")
+            return not subject or subject in requested or subject in {"user", "assistant"}
+
+        allowed = [card for card in cards if _subject_allowed(card)]
+        if not allowed:
+            return [], {}
+
+        bm25_ranked = self._index.rank(allowed, query)
+        bm25_top = bm25_ranked[:candidate_limit] if candidate_limit is not None else bm25_ranked
+        bm25_map: dict[str, tuple[int, float]] = {
+            card.card_id: (rank, float(score))
+            for rank, (card, score) in enumerate(bm25_top, 1)
+        }
+
+        vec_map: dict[str, tuple[int, float]] = {}
+        raw_vector_scores: dict[str, float] = {}
+        if self._embedding is not None:
+            model_name = getattr(self._embedding, "model", None)
+            cached = [
+                (card, vector)
+                for card in allowed
+                if model_name and (vector := cached_embedding(card, model_name)) is not None
+            ]
+            if cached:
+                query_vector = None
+                try:
+                    vectors = self._embedding.embed_batch([query])
+                    if vectors:
+                        query_vector = vectors[0]
+                except Exception:
+                    logger.warning("在线查询向量计算失败，已平滑降级纯 BM25")
+                if query_vector is not None:
+                    q_dim = len(query_vector)
+                    vec_hits: list[tuple[UserMemoryItem, float]] = []
+                    for card, vector in cached:
+                        if len(vector) != q_dim:
+                            continue
+                        sim = cosine_similarity(query_vector, vector)
+                        raw_vector_scores[card.card_id] = sim
+                        if sim >= self.config.vector_min_similarity:
+                            vec_hits.append((card, sim))
+                    vec_hits.sort(
+                        key=lambda pair: (not _entity_match(pair[0], query), -pair[1], pair[0].card_id)
+                    )
+                    vec_top = vec_hits[:candidate_limit] if candidate_limit is not None else vec_hits
+                    vec_map = {
+                        card.card_id: (rank, float(sim))
+                        for rank, (card, sim) in enumerate(vec_top, 1)
+                    }
+
+        by_id = {card.card_id: card for card in allowed}
+        merged_ids = set(bm25_map) | set(vec_map)
+        use_rrf = bool(vec_map)
+        rrf_k = self.config.rrf_k
+        ranked: list[tuple[UserMemoryItem, dict]] = []
+        for card_id in merged_ids:
+            card = by_id[card_id]
+            bm25_entry = bm25_map.get(card_id)
+            vec_entry = vec_map.get(card_id)
+            bm25_rank = bm25_entry[0] if bm25_entry else None
+            bm25_score = bm25_entry[1] if bm25_entry else 0.0
+            vec_rank = vec_entry[0] if vec_entry else None
+            vec_score = vec_entry[1] if vec_entry else raw_vector_scores.get(card_id)
+            if use_rrf:
+                score = (1.0 / (rrf_k + bm25_rank) if bm25_rank is not None else 0.0) + (
+                    1.0 / (rrf_k + vec_rank) if vec_rank is not None else 0.0
+                )
+            else:
+                score = bm25_score
+            if bm25_rank is not None and vec_rank is not None:
+                mode = "hybrid"
+            elif vec_rank is not None:
+                mode = "vector"
+            else:
+                mode = "bm25"
+            matched_entity = _entity_match(card, query)
+            ranked.append(
+                (
+                    card,
+                    dict(
+                        score=score,
+                        bm25_score=bm25_score,
+                        bm25_rank=bm25_rank,
+                        vector_score=vec_score,
+                        vector_rank=vec_rank,
+                        retrieval_mode=mode,
+                        matched_entity=matched_entity,
+                    ),
+                )
+            )
+        ranked.sort(
+            key=lambda pair: (
+                not pair[1]["matched_entity"],
+                -pair[1]["score"],
+                -_timestamp(pair[0].updated_at),
+                pair[0].card_id,
+            )
+        )
+        return ranked, raw_vector_scores
+
+    @staticmethod
+    def _match_reason(mode: str, matched_entity: bool) -> str:
+        if mode == "hybrid":
+            return "混合检索项目匹配" if matched_entity else "BM25+语义向量混合匹配"
+        if mode == "vector":
+            return "语义向量项目匹配" if matched_entity else "语义向量匹配"
+        return "BM25项目匹配" if matched_entity else "BM25关键词与正文匹配"
+
+    def _recall(self, scope, query, *, limit, exclude_card_ids=None):
         self._require_scope(scope)
-        if not is_personal_scope(scope) or not query.strip() or limit<=0: return (),[]
-        config=self._experience_config
-        cards=list(self._cards(scope,kind='reusable_experience'))
+        if not is_personal_scope(scope) or not query.strip() or limit <= 0:
+            return (), []
+        config = self._experience_config
+        if exclude_card_ids is None:
+            excluded = {hit.card_id for hit in self.pinned_preferences(scope) if hit.card_id}
+        else:
+            excluded = {cid for cid in exclude_card_ids if cid}
+        cards = list(self._cards(scope))
+        eligible = [card for card in cards if card.status.value == "active" and card.card_id not in excluded]
         query_terms = _terms(query, config=self.config)
-        base={card.card_id:score for card,score in self._index.rank(cards,query)}
-        rows=[];explanations=[]
+        # 在数据库读事务外执行混合排序（含可选在线查询向量请求）
+        hybrid_ranked, raw_vector_scores = self._rank_hybrid(
+            eligible, query, candidate_limit=self.config.rrf_candidate_limit
+        )
+        hybrid_by_id = {card.card_id: meta for card, meta in hybrid_ranked}
+        rows = []
+        explanations = []
         with self.db.read() as conn:
             for card in cards:
+                is_exp = card.kind is UserCardKind.REUSABLE_EXPERIENCE
                 card_terms = set(_terms(" ".join((*card.keywords, *card.payload.values())), config=self.config))
-                maturity=card_maturity(card,config.maturity_prior)
-                unused=self._jobs.unused_count(card,conn=conn)
-                multiplier=(1+config.maturity_weight*maturity) if config.enabled else 1
-                unused_multiplier=config.unused_weight if config.enabled and unused>=config.unused_threshold and not card.helpful_count else 1
-                score=base.get(card.card_id,0)*multiplier*unused_multiplier
-                reason='recall_disabled' if card.status.value!='active' else 'no_keyword_match' if card.card_id not in base else None
-                row=dict(card_id=card.card_id,revision=card.revision,content=card_text(card),content_origin='execution_snapshot',base_score=base.get(card.card_id,0),maturity=maturity,
-                    maturity_multiplier=multiplier,unused_count=unused,unused_multiplier=unused_multiplier,score=score,
-                    matched_entity=_entity_match(card,query),matched_keywords=[k for k in card.keywords if _contains(query,k)],
+                if is_exp:
+                    maturity = card_maturity(card, config.maturity_prior)
+                    unused = self._jobs.unused_count(card, conn=conn)
+                    multiplier = (1 + config.maturity_weight * maturity) if config.enabled else 1.0
+                    unused_multiplier = (
+                        config.unused_weight
+                        if config.enabled and unused >= config.unused_threshold and not card.helpful_count
+                        else 1.0
+                    )
+                else:
+                    maturity = 0.0
+                    unused = 0
+                    multiplier = 1.0
+                    unused_multiplier = 1.0
+                meta = hybrid_by_id.get(card.card_id)
+                base_score = meta["score"] if meta is not None else 0.0
+                score = base_score * multiplier * unused_multiplier
+                if card.status.value != "active":
+                    reason = "recall_disabled"
+                elif card.card_id in excluded:
+                    reason = "pinned"
+                elif meta is None:
+                    if card.card_id in raw_vector_scores:
+                        reason = "vector_below_threshold"
+                    else:
+                        reason = "no_match" if self._embedding is not None else "no_keyword_match"
+                else:
+                    reason = None
+                row = dict(
+                    card_id=card.card_id,
+                    revision=card.revision,
+                    kind=card.kind.value,
+                    content=card_text(card),
+                    content_origin="execution_snapshot",
+                    base_score=base_score,
+                    bm25_score=meta["bm25_score"] if meta is not None else 0.0,
+                    bm25_rank=meta["bm25_rank"] if meta is not None else None,
+                    vector_score=meta["vector_score"] if meta is not None else raw_vector_scores.get(card.card_id),
+                    vector_rank=meta["vector_rank"] if meta is not None else None,
+                    retrieval_mode=meta["retrieval_mode"] if meta is not None else "none",
+                    maturity=maturity,
+                    maturity_multiplier=multiplier,
+                    unused_count=unused,
+                    unused_multiplier=unused_multiplier,
+                    score=score,
+                    matched_entity=_entity_match(card, query),
+                    matched_keywords=[k for k in card.keywords if _contains(query, k)],
                     matched_terms=[term for term in query_terms if term in card_terms],
-                    rank=None,selection_rank=None,selected=False,exclusion_reason=reason,
-                    **{k:getattr(card,k) for k in ('used_count','judge_count','effective_count','helpful_count','harmful_count')})
+                    rank=None,
+                    selection_rank=None,
+                    selected=False,
+                    exclusion_reason=reason,
+                    **{k: getattr(card, k) for k in ("used_count", "judge_count", "effective_count", "helpful_count", "harmful_count")},
+                )
                 explanations.append(row)
-                if reason is None: rows.append((card,row))
-        rows.sort(key=lambda pair:(not pair[1]['matched_entity'],-pair[1]['score'],pair[0].used_count,-_timestamp(pair[0].updated_at),pair[0].card_id))
-        hits=[]
-        for index,(card,row) in enumerate(rows,1):
-            row.update(rank=index,selection_rank=index)
-            if len(hits)>=limit: row['exclusion_reason']='limit';continue
-            content=self._experience_text(card)
-            reason='BM25项目匹配' if row['matched_entity'] else 'BM25关键词与正文匹配'
-            row['selected']=True
-            hits.append(self._card_hit(card,score=row['score'],query=query,content=content,reason=reason))
-        return tuple(hits),sorted(explanations,key=lambda r:(r['rank'] is None,r['rank'] or 0,r['card_id']))
+                if reason is None:
+                    rows.append((card, row))
+        rows.sort(
+            key=lambda pair: (
+                not pair[1]["matched_entity"],
+                -pair[1]["score"],
+                pair[0].used_count if pair[0].kind is UserCardKind.REUSABLE_EXPERIENCE else 0,
+                -_timestamp(pair[0].updated_at),
+                pair[0].card_id,
+            )
+        )
+        hits = []
+        for index, (card, row) in enumerate(rows, 1):
+            row.update(rank=index, selection_rank=index)
+            if len(hits) >= limit:
+                row["exclusion_reason"] = "limit"
+                continue
+            content = self._experience_text(card)
+            reason = self._match_reason(row["retrieval_mode"], row["matched_entity"])
+            row["selected"] = True
+            hits.append(self._card_hit(card, score=row["score"], query=query, content=content, reason=reason))
+        return tuple(hits), sorted(explanations, key=lambda r: (r["rank"] is None, r["rank"] or 0, r["card_id"]))
 
 
     def search(self, scope: IdentityScope, query: str, *, source: str = "all",
@@ -141,17 +386,19 @@ class MemoryRetriever:
             self._trace_search(hits, (), offset, limit)
             return tuple(hits[max(offset, 0):max(offset, 0) + max(1, min(limit, self.config.max_search_limit))])
         terms = _terms(query, config=self.config)
-        if not terms:
+        if not terms and not (source in {"all", "card"} and self._embedding is not None and query):
             return ()
-        results: list[MemorySearchHit] = []
+        card_hits: list[MemorySearchHit] = []
+        other_hits: list[MemorySearchHit] = []
         if source in {"all", "card"}:
-            results.extend(self._search_cards(scope, query, terms, kind))
-        if source in {"all", "history"}:
-            results.extend(self._search_messages(scope, terms))
-        if source in {"all", "raw"}:
-            results.extend(self._search_tools(scope, terms))
-            results.extend(self._search_documents(scope, terms))
-        results.sort(key=lambda hit: (hit.source != "card", hit.match_reason != "BM25项目匹配", -hit.score, -hit.created_at, hit.reference))
+            card_hits.extend(self._search_cards(scope, query, terms, kind))
+        if terms and source in {"all", "history"}:
+            other_hits.extend(self._search_messages(scope, terms))
+        if terms and source in {"all", "raw"}:
+            other_hits.extend(self._search_tools(scope, terms))
+            other_hits.extend(self._search_documents(scope, terms))
+        other_hits.sort(key=lambda hit: (-hit.score, -hit.created_at, hit.reference))
+        results = [*card_hits, *other_hits]
         self._trace_search(results, terms, offset, limit)
         return tuple(results[max(offset, 0):max(offset, 0) + max(1, min(limit, self.config.max_search_limit))])
 
@@ -328,8 +575,17 @@ class MemoryRetriever:
         from agent.core.prompt.renderers import render_card
         return render_card(item)
 
-    def _search_cards(self,scope,query,terms,kind):
-        return [self._card_hit(card,score=score,query=query,reason='BM25项目匹配' if _entity_match(card,query) else 'BM25关键词与正文匹配') for card,score in self._index.rank(list(self._cards(scope,kind=kind)),query)]
+    def _search_cards(self, scope, query, terms, kind):
+        ranked, _ = self._rank_hybrid(list(self._cards(scope, kind=kind)), query, candidate_limit=None)
+        return [
+            self._card_hit(
+                card,
+                score=meta["score"],
+                query=query,
+                reason=self._match_reason(meta["retrieval_mode"], meta["matched_entity"]),
+            )
+            for card, meta in ranked
+        ]
 
     def _card_hit(self, item,*,score,query,content=None,reason='BM25关键词与正文匹配'):
         text=card_text(item)

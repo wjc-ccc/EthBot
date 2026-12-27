@@ -177,6 +177,11 @@ class MemoryTurnTrace(MemoryRecorder):
                 for document, text in snapshot.document_sections():
                     inject(document.reference or "file:" + document.book.path, document.book.content_hash, text)
                     framework = framework.replace(text, "", 1)
+                for entry in snapshot.pinned_preferences:
+                    text = entry.render()
+                    version = str(entry.revision) if entry.card_id and entry.revision else None
+                    inject(entry.reference, version, text)
+                    framework = framework.replace(text, "", 1)
                 inject(None, None, framework, "memory_framework")
             users = [content_text(message.get("content")) for message in messages if message.get("role") == "user"]
             experience = snapshot.render_experience()

@@ -5,7 +5,7 @@ import { memoryFixture, memoryStep } from './memoryFixture'
 
 test('the pasted turn becomes a short fact-based note, with no duplicate calls or search results', () => {
   const detail = memoryFixture(), model = buildMemoryPresentation(detail)
-  expect(model.summary).toBe('加载了 2 份文档，从 3 张经验中选中 1 张。')
+  expect(model.summary).toBe('加载了 2 份文档，从 3 张卡片中选中 1 张。')
   expect(model.toolsSummary).toBe('工具读取个人手册1次、搜索记忆2次。')
   expect(model.changeSummary).toBe('未记录到修改。')
   expect(model.documents.map(row => row.name)).toEqual(['PROJECT.md', 'MEMORY.md', 'POLICY.md'])
@@ -98,6 +98,18 @@ test('Markdown renders headings, tables and code without active HTML, images or 
   expect(host.querySelectorAll('img,script,iframe')).toHaveLength(0)
   expect(host.querySelector('a[href^="javascript:"]')).toBeNull()
   expect(host.querySelector('a')?.getAttribute('rel')).toContain('noopener')
+})
+
+test('recall exclusion reasons map pinned, vector threshold and no_match cleanly', () => {
+  const detail = memoryFixture()
+  const recall = detail.steps.find(step => step.step_id === 'recall')!
+  recall.outputs.candidates = [
+    { source_ref: 'card:p1', source_version: '1', selected: false, exclusion_reason: 'pinned', content: '全局偏好' },
+    { source_ref: 'card:v1', source_version: '1', selected: false, exclusion_reason: 'vector_below_threshold', content: '低相似卡' },
+    { source_ref: 'card:n1', source_version: '1', selected: false, exclusion_reason: 'no_match', content: '未命中卡' },
+  ]
+  const model = buildMemoryPresentation(detail)
+  expect(model.recalls[0]!.rows.map(row => row.reason)).toEqual(['已常驻偏好', '向量相似度低于阈值', '未命中'])
 })
 
 test('body normalization is only a reading transform, and line diff stays bounded by actual changes', () => {

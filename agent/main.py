@@ -67,8 +67,8 @@ def _print_runtime_banner(runtime: AgentRuntime) -> None:
         schedule = MemoryScheduleConfig()
         document = MemoryDocumentConfig()
         print(f"[memory] Markdown 分册目录: {Path(description.database).parent / context.directory}")
-        print(f"[memory] Reviewer: 每{schedule.batch_turns}轮提取，空闲{schedule.idle_seconds:g}秒刷新；reflection空闲{schedule.reflection_idle_seconds:g}秒执行")
-        print(f"[memory] {document.manual_filename} 按文档加载；经验 BM25 默认召回 {context.experience_limit} 张；其余内容按工具检索")
+        print(f"[memory] Reviewer: 单会话预热提取（最高每{schedule.batch_turns}轮），单会话空闲{schedule.idle_seconds:g}秒刷新；reflection空闲{schedule.reflection_idle_seconds:g}秒执行")
+        print(f"[memory] {document.manual_filename} 按文档加载；全局稳定偏好常驻上限 {context.pinned_preference_limit} 张/{context.pinned_preference_max_chars} 字；四类卡片按需召回 {context.experience_limit} 张；其余内容按工具检索")
     else:
         print("[memory] 已关闭")
 

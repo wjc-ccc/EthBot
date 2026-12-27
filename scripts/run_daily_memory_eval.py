@@ -18,7 +18,7 @@ sys.path.insert(0,str(ROOT))
 
 from agent.types.memory.review_scheduler import MemoryScheduleConfig
 from agent.types.memory.experience import MemoryExperienceConfig, experience_model_key
-from agent.core.memory.memory_embedding import ArkEmbedding
+from agent.core.memory.memory_embedding import build_embedding_from_env
 from agent.core.memory.memory_embedding_worker import MemoryEmbeddingWorker
 from agent.core.model.doubao import DoubaoModel
 from agent.core.provider import build_experience_judge
@@ -88,7 +88,7 @@ def network_services(store,task,*,embedding=False):
     phase="embedding" if embedding else "card_jev"
     client=AuditedHttp(store,task,phase)
     if embedding:
-        service=ArkEmbedding.from_env(client=client)
+        service=build_embedding_from_env(client=client)
     else:
         service=build_experience_judge()
         if service is not None:

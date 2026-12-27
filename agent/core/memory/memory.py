@@ -1,17 +1,22 @@
 """记忆模块：冻结上下文、公开工具、记录曝光，并拥有后台和事务写入流程。"""
 from __future__ import annotations
+import logging
 from pathlib import Path
 from agent.core.storage.sqlite.markdown_documents import MarkdownDocuments
 from agent.core.storage.sqlite.memory_retrieval import MemoryRetriever
 from agent.types.memory.context_loader import MemoryContextConfig
+from agent.types.memory.retrieval import MemoryRetrievalConfig
 from agent.types.memory.review_worker import MemoryReviewConfig
 from agent.types.memory.experience import MemoryExperienceConfig, experience_model_key
 from .memory_batch_reviewer import MemoryBatchReviewer
 from .memory_context_loader import MemoryContextLoader
+from .memory_embedding import MemoryEmbeddingError, build_embedding_from_env
 from .memory_extractor import MemoryExtractor
 from .memory_review_worker import MemoryReviewWorker
 from .memory_validator import MemoryValidator
 from .commit import MemoryTurnCommitter
+
+logger = logging.getLogger(__name__)
 
 
 class Memory:
@@ -47,10 +52,20 @@ class Memory:
         self._documents = MarkdownDocuments(
             root, storage.db, policy_paths=policy_paths, project_paths=project_books,
         )
+        retrieval_cfg = MemoryRetrievalConfig()
+        query_embedding = None
+        try:
+            query_embedding = build_embedding_from_env(
+                config=experience_config,
+                timeout_seconds=retrieval_cfg.query_embedding_timeout_seconds,
+            )
+        except MemoryEmbeddingError as exc:
+            logger.warning("在线查询向量服务配置不可用，已降级纯 BM25：%s", exc)
         self._retriever = MemoryRetriever(
             storage.db, document_root=root, documents=self._documents,
             allowed_document_paths=(*policy_paths, *project_books),
-            experience_config=experience_config, context_config=context_cfg, memory_jobs=storage.memory_jobs,
+            experience_config=experience_config, config=retrieval_cfg, context_config=context_cfg,
+            memory_jobs=storage.memory_jobs, embedding=query_embedding,
         )
         self._context = MemoryContextLoader(
             root=root, document_registry=storage.documents, documents=self._documents,
@@ -69,13 +84,16 @@ class Memory:
         if experience_config.enabled:
             from agent.core.provider import build_experience_judge
             from .memory_reflection import MemoryReflection
-            from .memory_embedding import ArkEmbedding
             from .memory_embedding_worker import MemoryEmbeddingWorker
 
             if memory_model is not None:
                 storage.memory_jobs.activate_model(experience_model_key(memory_model))
             judge = build_experience_judge(experience_config)
-            embedding = ArkEmbedding.from_env(config=experience_config)
+            embedding = None
+            try:
+                embedding = build_embedding_from_env(config=experience_config)
+            except MemoryEmbeddingError as exc:
+                logger.warning("后台卡片向量服务配置不可用，已跳过向量缓存：%s", exc)
             if judge is not None and memory_model is not None:
                 maintenance.append(MemoryReflection(storage, judge, experience_config, review_config=review))
             if embedding is not None:
@@ -102,8 +120,8 @@ class Memory:
     def edit(self, arguments, *, context):
         return self._editor.execute(arguments, context=context)
 
-    def activity(self, scope, *, running):
-        self._storage.review_scheduler.activity(scope.storage_key, running=running)
+    def activity(self, scope, *, running, session_id=None):
+        self._storage.review_scheduler.activity(scope.storage_key, running=running, session_id=session_id)
 
     def record_exposure(self, invocation, session, snapshot, perception_result, *,
                         iteration, model):
@@ -132,7 +150,7 @@ class Memory:
         if (snapshot is not None and snapshot.scope.storage_key == scope.storage_key
                 and snapshot.session_id == session.session_id and current_experience_visible):
             for entry in snapshot.experience_entries:
-                if entry.card_id and entry.revision:
+                if entry.kind == "reusable_experience" and entry.card_id and entry.revision:
                     stage(entry.card_id, entry.revision, entry.render())
         visible = {(message.get("tool_call_id"), message.get("content"))
                    for message in perception_result.messages if message.get("role") == "tool"
@@ -148,7 +166,10 @@ class Memory:
                 continue
             text = call.text
             if text and (call.protocol_id, text) in visible:
-                stage(call.readback_reference.partition(":")[2], revision, text)
+                card_id = call.readback_reference.partition(":")[2]
+                card = self._storage.memory.get(card_id, scope_key=scope.storage_key)
+                if card is not None and card.kind.value == "reusable_experience":
+                    stage(card_id, revision, text)
 
     def apply_turn(self, conn, session, turn, *, scope):
         self._committer.apply_turn(conn, session, turn, scope=scope)
