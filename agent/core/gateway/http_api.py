@@ -104,17 +104,26 @@ class _Handler(BaseHTTPRequestHandler):
         self._send_json({"error": "unauthorized"}, status=401)
         return False
 
-    def _read_json_body(self) -> dict:
-        length = int(self.headers.get("Content-Length") or 0)
+    def _read_json_body(self) -> dict | None:
+        def reject_nonfinite(value):
+            raise ValueError(value)
+
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return None
         if length <= 0:
-            return {}
+            return None
         raw = self.rfile.read(length)
         for encoding in ("utf-8", "gbk"):
             try:
-                return json.loads(raw.decode(encoding))
-            except (UnicodeDecodeError, json.JSONDecodeError):
+                body = json.loads(raw.decode(encoding), parse_constant=reject_nonfinite)
+                return body if isinstance(body, dict) else None
+            except UnicodeDecodeError:
                 continue
-        return {}
+            except (ValueError, RecursionError):
+                return None
+        return None
 
     def _parse_path(self) -> tuple[str, dict]:
         parsed = urlparse(self.path)
@@ -175,39 +184,45 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._authorized():
             return
         path, _query = self._parse_path()
-        if path == "/api/chat":
-            self._handle_chat()
-        elif path == "/api/reset":
-            self._handle_reset()
-        else:
+        if path not in ("/api/chat", "/api/reset"):
             self._send_json({"error": f"unknown path: {path}"}, status=404)
-
-    def _handle_chat(self) -> None:
+            return
         body = self._read_json_body()
+        if body is None:
+            self._send_json({"error": "请求体必须是 JSON 对象"}, status=400)
+            return
+        if path == "/api/chat":
+            self._handle_chat(body)
+        else:
+            self._handle_reset(body)
+
+    def _handle_chat(self, body: dict) -> None:
+        if not isinstance(body.get("text"), str) or not body["text"].strip():
+            self._send_json({"error": "text 不能为空"}, status=400)
+            return
         gateway = self.server.gateway
         channel = gateway.get_channel("frontier")
         if channel is None:
             self._send_json({"error": "frontier channel 未注册"}, status=500)
             return
         event = channel.parse_to_InboundEvent(body)
-        if not event.text:
-            self._send_json({"error": "text 不能为空"}, status=400)
-            return
         reply = gateway.ask(event)
         self._send_json({
             "reply": reply.text,
             "error": (reply.metadata or {}).get("error"),
         })
 
-    def _handle_reset(self) -> None:
-        body = self._read_json_body()
+    def _handle_reset(self, body: dict) -> None:
         gateway = self.server.gateway
         channel = gateway.get_channel("frontier")
         if channel is None:
             self._send_json({"error": "frontier channel 未注册"}, status=500)
             return
         reply = gateway.ask(channel.parse_to_InboundEvent({**body, "text": "/new"}))
-        self._send_json({"reply": reply.text})
+        payload = {"reply": reply.text}
+        if error := reply.metadata.get("error"):
+            payload["error"] = error
+        self._send_json(payload)
 
     def _require_debug(self) -> bool:
         if not self.server.enable_memory_debug:

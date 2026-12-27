@@ -1,8 +1,8 @@
 /** chat 类型。 */
 
 export interface ChatReply {
-  reply?: string
-  error?: string
+  reply: string
+  error?: string | null
 }
 
 export interface ChatMessage {
