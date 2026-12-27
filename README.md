@@ -4,19 +4,24 @@
 
 **第一次看代码，先打开 [agent.py](agent/core/agent.py)，搜索 `run_turn`。** 这里负责从收到一句话到交回答案的全过程。想知道程序怎么启动，再看 [build_runtime](agent/core/runtime.py)。
 
-```text
-网页 / 终端 / 消息平台
-  ↓  Channel 把不同格式的消息转成 InboundEvent
-Gateway 给同一会话的消息排队 ── /help、/new、/reset 在这里分流
-  ↓  普通消息
-Agent 取出历史，备好本轮记忆、技能和工具
-  ↓
-  ① Perception 选出这次要发给模型的内容
-  ↓
-  ② 模型决定下一步
-     ├─ 需要工具 → 执行工具，把结果加进对话 → 回到 ①
-     └─ 给出答案 → 提交到 SQLite → Gateway 把回复交回原渠道
+```mermaid
+flowchart TD
+    A["网页、终端、飞书、微信、QQ"] --> B["InboundEvent → MessageBus"]
+    C["定时任务、邮件通知"] --> B
+    B --> D["Gateway 按 session_key 排队"]
+    D --> E["Gateway 处理 /help、/new、/reset"]
+    E -->|普通请求| F["Agent.run_turn 加载历史，固定本轮记忆、技能和工具"]
+    F --> G["Perception 组装模型输入"]
+    G --> H{"主模型返回什么？"}
+    H -->|工具请求| I["Action 校验并执行，记录结果或拒绝原因"]
+    I -->|追加工具消息| G
+    H -->|最终回答| J["提交本轮记录到 SQLite"]
+    J --> K["Gateway 经 MessageBus 回送原渠道"]
+    J -.->|满足记忆处理条件| L["后台提炼、审核经验"]
+    L -.->|后续对话召回| F
 ```
+
+[SessionQueue](agent/core/gateway/session_queue.py) 让同一会话的消息依次执行，不同会话可以并行。[CronScheduler](agent/core/cron/scheduler.py) 为定时任务和邮件通知创建独立线程标识，交给同一个网关。邮件通知使用空工具集。
 
 ## 跟着一道算术题走一遍
 
@@ -42,9 +47,15 @@ Agent 取出历史，备好本轮记忆、技能和工具
 | `iteration` | 这一轮里第几次组装输入问模型 | 工具返回结果后进入下一次迭代 |
 | `attempt` | 同一份输入第几次尝试发送 | 模型请求失败后重试会递增，下一次迭代从 1 开始 |
 
+### 每次推理会重新准备哪些内容？
+
+同一轮复用已选定的记忆、技能和工具。工具返回后，[Perception](agent/core/perception/perception_engine.py) 重新组装输入，保留 P0、P1 内容，由 [Admission](agent/core/perception/perception_admission.py) 决定 P2 历史的展示形式。启用 [Anchor](agent/core/perception/perception_anchor.py) 时，上次实际输入用量达到阈值且未压缩历史超过保留轮数，才会尝试压缩较早的轮次。
+
+模型请求失败时，重试复用同一份输入。上面的计算器示例如果额外重试一次，就有 1 轮对话、2 次输入构建、3 次主模型请求和 1 次工具执行。[LoopConfig](agent/types/agent_loop.py) 默认每轮最多迭代 1000 次，每次请求最多额外重试 2 次。
+
 ### 不连真实模型也能跟一遍
 
-在仓库根目录运行下面的测试。它用预设的模型回复、真实的计算器和临时 SQLite，分别验证记忆与动作控制开关的四种组合。
+在仓库根目录运行下面的测试。它用预设的模型回复、真实的计算器和临时 SQLite，验证开启和关闭记忆时的工具清单、计算结果与落库记录。
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q tests/core/test_runtime.py::test_runtime_capability_matrix_and_committed_tool_facts
@@ -127,7 +138,7 @@ Agent 取出历史，备好本轮记忆、技能和工具
 
 [main.py](main.py) 转到 [agent/main.py](agent/main.py) 读取参数。[build_runtime](agent/core/runtime.py) 把模型、工具、记忆、存储和网关接起来，`AgentRuntime.start()` 再启动后台任务。显式命令行开关优先于 `--config` 的 JSON，未指定的值使用默认配置。
 
-下面的命令在仓库根目录执行。先创建 Python 3.11 虚拟环境，再安装后端和前端依赖。
+下面的命令在仓库根目录执行。使用 Python 3.11 和 Node.js 24。已有虚拟环境可以跳过第一行。
 
 ```powershell
 py -3.11 -m venv .venv
@@ -154,3 +165,10 @@ npm.cmd --prefix frontier run dev
 npm.cmd --prefix frontier test
 npm.cmd --prefix frontier run build
 ```
+
+## 从 PR 到生产部署
+
+1. 向 `main` 提交 PR 后，[EthBot CI](.github/workflows/ci.yml) 并行运行 Python 测试和 Frontier 测试与构建。两项结束后，只要工作流未取消，DeepSeek 就会审查 PR 差异。三项检查通过后，由仓库所有者复核并手动合并。分支与审查规则见 [AGENTS.md](AGENTS.md)。
+2. 推送到 `main` 会触发 [Deploy EthBot](.github/workflows/deploy.yml)。工作流也支持手动运行，只有 `main` 可以执行生产部署。重新测试、构建通过后，用 SSH 和 rsync 将后端与前端构建产物同步到 `/opt/ethbot`，保留服务器上的 `.env`、`data/` 和 `.venv/`。同步使用 `--delete`，同步范围内仅在服务器存在的文件会被删除。
+3. 部署需要 Actions Secrets `SSH_HOST`、`SSH_PRIVATE_KEY` 和 `SSH_KNOWN_HOSTS`。可选的 `SSH_USER`、`SSH_PORT` 默认分别为 `root`、`22`。部署账号需能管理系统用户和 systemd 服务。脚本按依赖变化更新虚拟环境，重启 [ethbot.service](deploy/ethbot.service)，后端进程以 `ethbot` 用户运行。
+4. 在对应提交的 Actions 记录里查看部署作业。脚本检查服务处于活动状态，并从服务器本机请求 `http://127.0.0.1:8000/api/status`，收到 `200` 或 `401` 即通过。公网访问、模型回答和消息平台回送需要另外验证。
