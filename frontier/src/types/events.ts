@@ -22,6 +22,7 @@ export interface EmitStepView {
 
 export interface LoopTurnCard {
   turnId: string
+  sessionId?: string
   createdAt: number
   open: boolean
   steps: Array<EmitStepView & { id: string }>

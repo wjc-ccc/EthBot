@@ -177,7 +177,12 @@ class Gateway:
             return self._reply(event, self.config.help_text)
         if text in self.config.reset_commands:
             reset = self.agent.reset_session(session_key, event.source)
-            return self._reply(event, f"已新开会话 session_id={reset.new_session.session_id}")
+            return self._reply(
+                event,
+                f"已新开会话 session_id={reset.new_session.session_id}",
+                session_id=reset.new_session.session_id,
+                session_key=session_key,
+            )
         result = self.agent.run_turn(session_key, event)
         metadata = dict(turn_id=result.turn_id, session_id=result.session_id, session_key=session_key)
         if result.error:

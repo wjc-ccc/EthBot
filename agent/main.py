@@ -48,6 +48,7 @@ from .core.channel.channel_cli import CliChannel
 from .core.channel.registry import autostart_channels
 from agent.core.gateway.http_api import FrontierHttpServer
 from agent.core.runtime import AgentRuntime, build_runtime
+from agent.core.storage.sqlite.notes_store import NotesStore
 from agent.types.runtime import RuntimeConfig
 
 logger = logging.getLogger(__name__)
@@ -79,26 +80,32 @@ def _run_http(runtime: AgentRuntime, *, port: int, enable_memory_debug: bool) ->
 
     gateway = runtime.gateway
     runtime.start()
-    server = FrontierHttpServer(
-        gateway, port=port, enable_memory_debug=enable_memory_debug,
-        observe_databases={"agent": runtime.storage.db.path},
-        api_token=AGENT_HTTP_TOKEN,
-        allowed_origins=AGENT_HTTP_ALLOWED_ORIGINS, storage=runtime.storage, perception_trace=runtime.perception_trace,
-        memory=runtime.memory, request_contexts=runtime.agent.request_contexts,
-    )
-    print(f"[backend] HTTP API 已启动: http://127.0.0.1:{port}")
-    if AGENT_HTTP_TOKEN is None:
-        print("[backend] 未配置 AGENT_HTTP_TOKEN：仅限本机访问，浏览器 Origin 白名单仍生效")
-    print("[backend] 前端开发: cd frontier && npm run dev")
-    if enable_memory_debug:
-        print("[backend] Memory Debug API 已开启（/api/debug/memory/*）")
-    _print_runtime_banner(runtime)
+    notes_store = NotesStore(runtime.storage.db.path.parent / "notes.db")
+    server = None
     try:
+        server = FrontierHttpServer(
+            gateway, port=port, enable_memory_debug=enable_memory_debug,
+            observe_databases={"agent": runtime.storage.db.path},
+            api_token=AGENT_HTTP_TOKEN,
+            allowed_origins=AGENT_HTTP_ALLOWED_ORIGINS, storage=runtime.storage, notes_store=notes_store,
+            perception_trace=runtime.perception_trace,
+            memory=runtime.memory, request_contexts=runtime.agent.request_contexts,
+        )
+        print(f"[backend] HTTP API 已启动: http://127.0.0.1:{port}")
+        print(f"[board] 任务看板库: {notes_store.path}")
+        if AGENT_HTTP_TOKEN is None:
+            print("[backend] 未配置 AGENT_HTTP_TOKEN：仅限本机访问，浏览器 Origin 白名单仍生效")
+        print("[backend] 前端开发: cd frontier && npm run dev")
+        if enable_memory_debug:
+            print("[backend] Memory Debug API 已开启（/api/debug/memory/*）")
+        _print_runtime_banner(runtime)
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        server.server_close()
+        if server is not None:
+            server.server_close()
+        notes_store.close()
         runtime.stop()
         print("[backend] 已停止")
 

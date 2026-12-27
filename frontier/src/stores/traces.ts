@@ -50,8 +50,11 @@ export const useTraceStore = defineStore('traces', () => {
     }
   }
 
-  async function select(module: string) {
-    if (module !== selectedModule.value) {
+  async function select(module: string, initialFilters?: Record<string, FilterValue>) {
+    if (initialFilters) {
+      offset.value = 0
+      filters.value = { ...initialFilters }
+    } else if (module !== selectedModule.value) {
       offset.value = 0
       filters.value = {}
     }

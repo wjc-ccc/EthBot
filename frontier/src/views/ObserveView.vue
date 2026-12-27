@@ -54,11 +54,24 @@ async function selectSource() {
   busy.value = true
   try {
     const source = selected.value
-    if (source.trace) await traces.select(source.trace)
+    if (source.trace) {
+      if (source.trace === 'memory') {
+        const nextFilters: Record<string, FilterValue> = traces.selectedModule === 'memory' ? { ...traces.filters } : {}
+        const queryTurn = typeof route.query.turn_id === 'string' ? route.query.turn_id.trim() : ''
+        const querySession = typeof route.query.session_id === 'string' ? route.query.session_id.trim() : ''
+        if (queryTurn) nextFilters.turn_id = queryTurn
+        else delete nextFilters.turn_id
+        if (querySession) nextFilters.session_id = querySession
+        else delete nextFilters.session_id
+        await traces.select(source.trace, nextFilters)
+      } else {
+        await traces.select(source.trace)
+      }
+    }
     else if (source.table) await tables.select(source.database, source.table)
   } finally { if (requestId === sourceRequestId) busy.value = false }
 }
-watch(() => [moduleId.value, route.query.source], () => { void selectSource() })
+watch(() => [moduleId.value, route.query.source, route.query.turn_id, route.query.session_id], () => { void selectSource() })
 async function refresh() {
   busy.value = true
   try {
@@ -86,8 +99,16 @@ function details(row: Record<string, unknown>) {
 }
 async function filterId(name: 'turn_id' | 'session_id', id: string) {
   detailTrace.value = ''
-  if (name === 'turn_id') traceTurn.value = id; else traceSession.value = id
-  await filter(name, id || undefined)
+  const cleaned = id.trim()
+  if (name === 'turn_id') traceTurn.value = cleaned; else traceSession.value = cleaned
+  const nextQuery = { ...route.query }
+  if (cleaned) nextQuery[name] = cleaned
+  else delete nextQuery[name]
+  if ((route.query[name] || '') !== cleaned) {
+    await router.replace({ query: nextQuery })
+  } else {
+    await filter(name, cleaned || undefined)
+  }
 }
 onMounted(refresh)
 </script>
