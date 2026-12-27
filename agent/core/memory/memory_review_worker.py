@@ -75,6 +75,8 @@ class MemoryReviewWorker:
             thread = threading.Thread(target=renew, daemon=True)
             thread.start()
             result = None
+            committed = False
+            job_session_id = job.input.get("session_id")
             try:
                 from .memory_trace import MemoryRecorder
                 from agent.core.storage.sqlite.memory_jobs import attempt_run_id
@@ -96,20 +98,22 @@ class MemoryReviewWorker:
                     raise LookupError("提取来源缺失")
                 if any(session.scope_key != job.scope_key for session in sessions):
                     raise ValueError("提取来源跨身份")
-                job_session_id = job.input.get("session_id")
                 if job_session_id is not None and (
                     any(turn.session_id != job_session_id for turn in turns)
                     or any(session.session_id != job_session_id for session in sessions)
                 ):
                     raise ValueError("提取来源跨会话")
-                if len({turn.session_id for turn in turns}) > 1:
-                    raise ValueError("提取来源包含多个会话")
-                with recorder.activate():
-                    result = self._reviewer.review_batch(turns, sessions)
-                self._committer.commit(job, result, now=int(self._clock() * 1000))
-                self._storage.review_scheduler.flush_backlog(
-                    scope_key=job.scope_key, session_id=job_session_id
-                )
+                unique_sessions = tuple(dict.fromkeys(turn.session_id for turn in turns))
+                if len(unique_sessions) > 1:
+                    if job_session_id is not None:
+                        raise ValueError("提取来源包含多个会话")
+                    self._split_legacy_multisesion_job(job, turns)
+                    committed = True
+                else:
+                    with recorder.activate():
+                        result = self._reviewer.review_batch(turns, sessions)
+                    self._committer.commit(job, result, now=int(self._clock() * 1000))
+                    committed = True
             except Exception as exc:
                 try:
                     jobs.fail(
@@ -126,8 +130,64 @@ class MemoryReviewWorker:
             finally:
                 stop.set()
                 thread.join()
+            if committed:
+                try:
+                    self._storage.review_scheduler.flush_backlog(
+                        scope_key=job.scope_key, session_id=job_session_id
+                    )
+                except Exception:
+                    logger.exception("提取提交后积压检查失败，不影响已提交任务")
             processed += 1
             self._maintain()
+
+    def _split_legacy_multisesion_job(self, job, turns):
+        """将升级前无 session_id 的跨会话遗留提取任务按会话拆分为标准单会话任务。"""
+        import uuid
+        from agent.core.storage.sqlite.codec import dumps
+        from agent.core.storage.sqlite.memory_jobs import (
+            enqueue_memory_job,
+            finish_memory_job,
+            require_memory_claim,
+        )
+
+        now = int(self._clock() * 1000)
+        grouped: dict[str, list] = {}
+        for turn in turns:
+            grouped.setdefault(turn.session_id, []).append(turn)
+        child_job_ids = []
+        with self._storage.db.write() as conn:
+            require_memory_claim(conn, job, now)
+            trigger = job.input.get("trigger", "flush")
+            for session_id, session_turns in grouped.items():
+                ordered = sorted(
+                    session_turns,
+                    key=lambda t: (
+                        t.sequence_no if getattr(t, "sequence_no", None) is not None else 0,
+                        t.finished_at,
+                        t.turn_id,
+                    ),
+                )
+                turn_ids = [t.turn_id for t in ordered]
+                identity = str(
+                    uuid.uuid5(
+                        uuid.NAMESPACE_URL,
+                        dumps(["extract", job.scope_key, session_id, turn_ids]),
+                    )
+                )
+                child, _ = enqueue_memory_job(
+                    conn,
+                    scope_key=job.scope_key,
+                    job_type="extract",
+                    identity=identity,
+                    input={
+                        "trigger": trigger,
+                        "session_id": session_id,
+                        "turn_ids": turn_ids,
+                    },
+                    now=now,
+                )
+                child_job_ids.append(child.job_id)
+            finish_memory_job(conn, job, {"split_into": child_job_ids}, now)
 
     def _maintain(self):
         for step in self._maintenance:

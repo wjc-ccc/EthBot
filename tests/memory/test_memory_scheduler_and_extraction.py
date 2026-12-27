@@ -5,6 +5,8 @@ import json
 import time
 from types import SimpleNamespace
 
+import pytest
+
 from agent.core.memory.memory_batch_reviewer import MemoryBatchReviewer
 from agent.core.memory.memory_extractor import MemoryExtractor
 from agent.core.memory.memory_review_worker import MemoryReviewWorker
@@ -389,13 +391,11 @@ def test_p1_zero_card_chunking_rollback_and_automatic_disabled(tmp_path):
     assert rb_job is not None
     # 故意伪造失效 claim_token 触发 LeaseLostError
     bad_job = rb_job.__class__(**{**rb_job.__dict__, "claim_token": "stale-token"})
+    from agent.core.storage.sqlite.errors import LeaseLostError
     from agent.types.memory.extraction import MemoryReviewResult
 
-    try:
-        storage.review_committer.commit(bad_job, MemoryReviewResult(), now=clock.ms)
-        raise AssertionError("应抛出租约失效异常")
-    except Exception:
-        pass
+    with pytest.raises(LeaseLostError):
+        storage.review_committer.commit(bad_job, MemoryReviewResult(candidates=()), now=clock.ms)
     with storage.db.read() as conn:
         assert storage.review_scheduler.session_threshold(conn, scope.storage_key, sess_rb.session_id) == 1
 
@@ -636,12 +636,70 @@ def test_p2_background_injection_escape_evidence_isolation_and_fragmentation(tmp
 
     # 2. 跨会话或轮次与 session 不一致必须报错
     sess_other, _ = _commit_turn(storage, scope, "s-other", "other-1", "另一会话", clock=clock)
-    try:
+    with pytest.raises(ValueError):
         extractor.extract_batch(
             (storage.executions.get_record("sec-cur"),),
             (storage.sessions.get_session(sess_other.session_id),),
         )
-        raise AssertionError("轮次与会话不一致必须抛出 ValueError")
-    except ValueError:
-        pass
+
+
+def test_p1_flush_backlog_error_does_not_fail_committed_job_and_legacy_multisesion_splits(tmp_path):
+    from agent.core.storage.sqlite.memory_jobs import enqueue_memory_job
+
+    clock = _FakeClock()
+    storage = RuntimeStorage.open(
+        tmp_path / "resilience.db",
+        memory_schedule_config=MemoryScheduleConfig(batch_turns=5, idle_seconds=60.0),
+    )
+    scope = IdentityScope(tenant_id="cli", user_id="u1")
+    model = _RecordingExtractorModel()
+    worker = _make_worker(storage, model, clock)
+
+    # 1. commit 成功后若 flush_backlog 抛异常，不得对已提交的 job 调用 jobs.fail
+    sess, _ = _commit_turn(storage, scope, "s-ok", "ok1", "第一轮", clock=clock)
+    original_flush_backlog = storage.review_scheduler.flush_backlog
+
+    def _boom(**kwargs):
+        raise RuntimeError("database is locked")
+
+    storage.review_scheduler.flush_backlog = _boom
+    try:
+        assert worker.process_pending() == 1
+    finally:
+        storage.review_scheduler.flush_backlog = original_flush_backlog
+
+    jobs = storage.memory_jobs.list(job_type="extract", scope_key=scope.storage_key)
+    assert len(jobs) == 1 and jobs[0].status == "completed" and jobs[0].last_error is None
+
+    # 2. 升级前无 session_id 的跨会话遗留 extract 任务被按会话拆分并全部成功提取
+    storage_legacy = RuntimeStorage.open(
+        tmp_path / "legacy.db",
+        memory_schedule_config=MemoryScheduleConfig(automatic=False, batch_turns=5),
+    )
+    sess_x, _ = _commit_turn(storage_legacy, scope, "sx", "x1", "会话X首轮", clock=clock)
+    clock.advance(1.0)
+    sess_y, _ = _commit_turn(storage_legacy, scope, "sy", "y1", "会话Y首轮", clock=clock)
+    with storage_legacy.db.write() as conn:
+        conn.execute("UPDATE turns SET memory_pending=0 WHERE turn_id IN ('x1','y1')")
+        legacy_job, _ = enqueue_memory_job(
+            conn,
+            scope_key=scope.storage_key,
+            job_type="extract",
+            identity="legacy-multi-session-job",
+            input={"trigger": "shutdown", "turn_ids": ["x1", "y1"]},
+            now=clock.ms,
+        )
+    model_legacy = _RecordingExtractorModel()
+    worker_legacy = _make_worker(storage_legacy, model_legacy, clock)
+    assert worker_legacy.process_pending() == 3  # 1 拆分 + 2 单会话子任务
+    assert storage_legacy.memory_jobs.get(legacy_job.job_id).status == "completed"
+    # 模型收到的两次提取请求均严格单会话
+    assert [[s["user_text"] for s in call["parsed"]["sources"]] for call in model_legacy.calls] == [
+        ["会话X首轮"],
+        ["会话Y首轮"],
+    ]
+    # 每个会话各完成 1 批（阈值从 1 升为 2），原拆分父任务不误多计
+    with storage_legacy.db.read() as conn:
+        assert storage_legacy.review_scheduler.session_threshold(conn, scope.storage_key, sess_x.session_id) == 2
+        assert storage_legacy.review_scheduler.session_threshold(conn, scope.storage_key, sess_y.session_id) == 2
 
