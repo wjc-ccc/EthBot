@@ -23,8 +23,6 @@ def check_request(request, tool, validator, invocation, calls) -> ToolPolicy:
     else:
         operation = args.get("operation") or args.get("action")
         policy = contract.operations.get(operation, contract.policy) if isinstance(operation, str) else contract.policy
-    if policy.requires_approval or policy.risk in {"high", "critical"}:
-        raise ValueError("approval_required")
     if policy.permission != "any" and not invocation.actor_id:
         raise ValueError("permission_denied")
     if policy.permission == "admin" and invocation.role != "admin":

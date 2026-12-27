@@ -4,6 +4,7 @@ from __future__ import annotations
 from functools import partial
 from pathlib import Path
 
+from agent.core.action.permission import PermissionManager
 from agent.core.agent import Agent
 from agent.core.agent_loop_trace import AgentLoopTrace
 from agent.core.channel.channel_frontier import FrontierChannel
@@ -94,7 +95,12 @@ def build_runtime(config: RuntimeConfig | None = None, *, model_registry=None) -
     SkillRepository(skills_root, db=storage.db).record(skills.loaded())
     jobs = JobStore(data_root / "users")
     bus = MessageBus(maxsize=(config.gateway_config or GatewayConfig()).queue_size)
-    tools = Tools(trace=trace, database=storage.db)
+    permissions = PermissionManager(
+        config.permissions,
+        workspace_root=ROOT,
+        data_root=data_root,
+    )
+    tools = Tools(trace=trace, database=storage.db, permissions=permissions)
     tools.load(LocalTools())
     tools.load(skills)
     tools.load(jobs)

@@ -25,7 +25,7 @@ class ActionTrace:
         self.started_at = int(time.time() * 1000)
         trace.tool_start(request, invocation, self.fact_id)
 
-    def finish(self, result, effect):
+    def finish(self, result, effect, *, decision=None):
         request, invocation = self.request, self.invocation
         fact_id, created_at = self.fact_id, self.started_at
         finished_at = int(time.time() * 1000)
@@ -40,7 +40,7 @@ class ActionTrace:
             pending_mutation=result.pending_mutation, effect_state=effect,
             readback_reference=result.readback_reference,
         )
-        self.trace.tool_result(record, invocation)
+        self.trace.tool_result(record, invocation, decision=decision)
         if request.name.startswith("memory_"):
             from agent.core.memory.memory_trace import trace_operation
             mutation = record.pending_mutation.model_dump(mode="json") if record.pending_mutation else None

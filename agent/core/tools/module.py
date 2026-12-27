@@ -4,6 +4,7 @@ from copy import deepcopy
 
 from jsonschema import Draft202012Validator
 
+from agent.core.action.permission import PermissionManager
 from agent.core.action.runtime import TurnTools
 from agent.types.tools import ToolProvider, ToolInvocationContext
 
@@ -27,13 +28,14 @@ def strict_schema(schema):
 
 
 class Tools:
-    def __init__(self, *, trace=None, database=None):
+    def __init__(self, *, trace=None, database=None, permissions: PermissionManager | None = None):
         if trace is None:
             from agent.core.agent_loop_trace import AgentLoopTrace
             from agent.core.event_bus import EventBus
             from agent.core.perception.perception_trace import PerceptionTrace
             trace = AgentLoopTrace(EventBus(), PerceptionTrace())
         self.trace = trace
+        self.permissions = permissions if permissions is not None else PermissionManager()
         self._entries = {}
         self._schemas = []
         self._database = database
@@ -74,7 +76,7 @@ class Tools:
             raise ValueError(f"未知工具集: {toolset}")
         entries = self._entries if toolset == "default" else {}
         return TurnTools(entries, invocation, trace=self.trace, database=self._database,
-                         pool=self._pool, schemas=self._schemas if entries else [])
+                         pool=self._pool, schemas=self._schemas if entries else [], permissions=self.permissions)
 
     def get(self, name):
         return self._entries.get(name)

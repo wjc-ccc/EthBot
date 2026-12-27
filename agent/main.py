@@ -49,6 +49,7 @@ from .core.channel.registry import autostart_channels
 from agent.core.gateway.http_api import FrontierHttpServer
 from agent.core.runtime import AgentRuntime, build_runtime
 from agent.core.storage.sqlite.notes_store import NotesStore
+from agent.types.action.permission import PERMISSION_MODES, PermissionConfig
 from agent.types.runtime import RuntimeConfig
 
 logger = logging.getLogger(__name__)
@@ -58,6 +59,8 @@ def _print_runtime_banner(runtime: AgentRuntime) -> None:
     description = runtime.describe()
     print(f"[runtime] model={description.model} memory={description.memory} storage={description.storage}")
     print(f"[runtime] tools={', '.join(description.tools)}")
+    if getattr(runtime, "tools", None) is not None:
+        print(f"[action] permission_mode={runtime.tools.permissions.mode}")
     if description.database is not None:
         print(f"[storage] SQLite 数据库: {description.database}")
     if description.memory:
@@ -158,6 +161,12 @@ def _parse_args() -> tuple[argparse.Namespace, RuntimeConfig]:
     parser.add_argument("--cli", action="store_true", help="终端对话模式（默认 HTTP 模式）")
     parser.add_argument("--port", type=int, default=8000, help="HTTP 模式监听端口")
     parser.add_argument(
+        "--permission-mode",
+        choices=PERMISSION_MODES,
+        default=None,
+        help="权限模式（default / acceptEdits / plan / dontAsk / bypassPermissions），覆盖默认权限配置",
+    )
+    parser.add_argument(
         "--use-memory",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -176,9 +185,15 @@ def _parse_args() -> tuple[argparse.Namespace, RuntimeConfig]:
             config = RuntimeConfig.from_dict(json.loads(args.config.read_text(encoding="utf-8-sig")))
         except (OSError, ValueError, TypeError) as exc:
             parser.error(f"无法加载 runtime config: {exc}")
+    permissions = config.permissions
+    if args.permission_mode is not None:
+        permissions = (permissions or PermissionConfig()).model_copy(
+            update={"default_mode": args.permission_mode}
+        )
     return args, replace(
         config,
         use_memory=config.use_memory if args.use_memory is None else args.use_memory,
+        permissions=permissions,
     )
 
 

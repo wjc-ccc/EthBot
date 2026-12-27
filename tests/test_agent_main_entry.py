@@ -58,3 +58,72 @@ def test_http_startup_passes_effective_switches_to_runtime(monkeypatch, switches
     (config, http_options), = captured
     assert config.use_memory == expected
     assert http_options == {"port": 9000, "enable_memory_debug": False}
+
+
+def test_main_permission_mode_cli_flag_overrides_config_default_mode(tmp_path, monkeypatch):
+    import json
+    from agent import main
+    from logging import loggingTool
+
+    path = tmp_path / "runtime.json"
+    path.write_text(
+        json.dumps(
+            {
+                "use_memory": False,
+                "permissions": {
+                    "default_mode": "plan",
+                    "allow": ["bash(pytest *)"],
+                    "deny": ["read_file(**/.env)"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    captured = []
+    monkeypatch.setattr(loggingTool, "setup_logging", lambda: None)
+    monkeypatch.setattr(main, "build_runtime", lambda config: config)
+    monkeypatch.setattr(main, "_run_cli", captured.append)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["main.py", "--cli", "--config", str(path), "--permission-mode", "acceptEdits"],
+    )
+    main.main()
+    config, = captured
+    assert config.permissions is not None
+    assert config.permissions.default_mode == "acceptEdits"
+    assert config.permissions.allow == ("bash(pytest *)",)
+    assert config.permissions.deny == ("read_file(**/.env)",)
+
+
+def test_build_runtime_wires_permissions_and_banner_prints_mode(tmp_path, capsys):
+    import json
+    from types import SimpleNamespace
+    from agent import main
+    from agent.core.runtime import build_runtime
+    from agent.types.action.permission import PermissionConfig
+    from agent.types.model import ModelResponse
+    from agent.types.runtime import RuntimeConfig
+
+    (tmp_path / "permissions.json").write_text(
+        json.dumps({"allow": ["bash(pytest *)"]}),
+        encoding="utf-8",
+    )
+    fake_model = SimpleNamespace(name="fake", chat=lambda *args, **kwargs: ModelResponse(text="ok"))
+    runtime = build_runtime(
+        RuntimeConfig(
+            use_memory=False,
+            data_root=tmp_path,
+            permissions=PermissionConfig(default_mode="plan", deny=("calculator",)),
+        ),
+        model_registry=SimpleNamespace(get=lambda *args: fake_model),
+    )
+    try:
+        assert runtime.tools.permissions.mode == "plan"
+        assert any(rule.raw == "bash(pytest *)" and rule.source == "local" for rule in runtime.tools.permissions.allow_rules)
+        assert any(rule.raw == "calculator" and rule.source == "config" for rule in runtime.tools.permissions.deny_rules)
+        main._print_runtime_banner(runtime)
+        out = capsys.readouterr().out
+        assert "[action] permission_mode=plan" in out
+    finally:
+        runtime.stop()
