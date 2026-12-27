@@ -115,15 +115,21 @@ def test_chat_and_reset_target_the_requested_session(running):
     identity = {"chat_id": "room-1", "user_id": "alice"}
     assert _request(port, "GET", "/api/sessions")[:2] == (200, {"sessions": []})
     status, data, headers = _request(port, "POST", "/api/chat", body={**identity, "text": "你好"})
-    assert status == 200 and data == {"reply": "pong", "error": None}
+    assert status == 200 and data["reply"] == "pong" and data["error"] is None
     assert headers["Content-Type"] == "application/json; charset=utf-8"
     before, = _request(port, "GET", "/api/sessions")[1]["sessions"]
+    assert data["session_id"] == before["session_id"]
+    assert data["session_key"] == before["session_key"]
+    assert isinstance(data["turn_id"], str) and data["turn_id"]
     assert ":room-1:user:alice" in before["session_key"]
     assert before["author_id"] == "alice" and before["message_count"] > 0
 
     status, data, _ = _request(port, "POST", "/api/reset", body=identity)
     after, = _request(port, "GET", "/api/sessions")[1]["sessions"]
     assert status == 200 and after["session_id"] in data["reply"]
+    assert data["session_id"] == after["session_id"]
+    assert data["session_key"] == after["session_key"]
+    assert data["turn_id"] is None
     assert after["session_key"] == before["session_key"]
     assert after["session_id"] != before["session_id"] and after["message_count"] == 0
     assert model.calls == 1
@@ -161,4 +167,10 @@ def test_gateway_errors_are_visible_to_frontier(running, monkeypatch, path):
     for error in ("等待 Agent 回复超时", "处理失败"):
         monkeypatch.setattr(Gateway, "ask", Mock(return_value=OutboundReply(text="", metadata={"error": error})))
         status, data, _ = _request(port, "POST", path, body={"text": "ping"})
-        assert status == 200 and data == {"reply": "", "error": error}
+        assert status == 200 and data == {
+            "reply": "",
+            "error": error,
+            "session_id": None,
+            "turn_id": None,
+            "session_key": None,
+        }

@@ -11,6 +11,7 @@ const chat = useChatStore()
       <RouterLink class="btn btn-ghost" to="/" active-class="btn-active">对话</RouterLink>
       <RouterLink class="btn btn-ghost" to="/observe/trace" active-class="btn-active">模块观察</RouterLink>
       <button class="btn btn-ghost" title="重开当前会话" @click="chat.newSession()">新会话</button>
+      <RouterLink class="btn btn-ghost" to="/board" active-class="btn-active">任务看板</RouterLink>
     </div>
   </header>
 </template>

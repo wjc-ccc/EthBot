@@ -3,6 +3,9 @@
 export interface ChatReply {
   reply: string
   error?: string | null
+  session_id?: string | null
+  turn_id?: string | null
+  session_key?: string | null
 }
 
 export interface ChatMessage {

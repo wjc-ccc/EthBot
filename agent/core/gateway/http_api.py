@@ -34,6 +34,9 @@ import hmac
 import json
 import logging
 import queue
+import re
+import select
+import time
 from collections.abc import Iterable, Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -41,6 +44,7 @@ from urllib.parse import parse_qs, urlparse
 
 from ..channel.channel_frontier import FrontierChannel
 from agent.types.events import LoopEvent
+from agent.types.notes import BoardItemCreate, BoardItemUpdate
 from pydantic import ValidationError
 from agent.types.perception.trace import PerceptionTurnTrace
 from ..gateway.session_key import build_session_key
@@ -56,6 +60,8 @@ logger = logging.getLogger(__name__)
 # SSE 心跳间隔（秒）：防止代理/浏览器静默断连
 from agent.types.observability import ObservabilityConfig
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_MAX_BOARD_BODY_BYTES = 1024 * 1024
+_BOARD_ITEM_PATH_RE = re.compile(r"^/api/board/items/([A-Za-z0-9_-]{1,64})$")
 
 
 def _event_to_json(event: LoopEvent) -> str:
@@ -82,12 +88,55 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self.send_header("Access-Control-Allow-Origin", origin)
         self.send_header("Vary", "Origin")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+
+    def _drain_small_body(self, limit: int = 65536, timeout: float = 0.05) -> None:
+        # Expect: 100-continue 客户端尚未发送正文，直接跳过避免等待
+        if self.headers.get("Expect"):
+            self.close_connection = True
+            return
+        raw_len = self.headers.get("Content-Length")
+        if not raw_len:
+            return
+        try:
+            length = int(raw_len)
+        except ValueError:
+            self.close_connection = True
+            return
+        if not (0 < length <= limit):
+            self.close_connection = True
+            return
+        self.close_connection = True
+        remaining = length
+        deadline = time.monotonic() + timeout
+        prev_timeout = None
+        try:
+            prev_timeout = self.connection.gettimeout()
+            while remaining > 0:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                ready, _, _ = select.select([self.connection], [], [], min(left, 0.02))
+                if not ready:
+                    break
+                self.connection.settimeout(min(left, 0.02))
+                chunk = self.rfile.read1(min(remaining, 8192)) if hasattr(self.rfile, "read1") else self.rfile.read(remaining)
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except (TimeoutError, OSError, ValueError):
+            pass
+        finally:
+            try:
+                self.connection.settimeout(prev_timeout)
+            except (OSError, ValueError):
+                pass
 
     def _origin_allowed(self) -> bool:
         origin = self.headers.get("Origin")
         if origin and origin not in self.server.allowed_origins:
+            self._drain_small_body()
             self._send_json({"error": "origin not allowed"}, status=403)
             return False
         return True
@@ -101,6 +150,7 @@ class _Handler(BaseHTTPRequestHandler):
         supplied = self.headers.get("Authorization", "").encode("utf-8")
         if hmac.compare_digest(supplied, f"Bearer {token}".encode("utf-8")):
             return True
+        self._drain_small_body()
         self._send_json({"error": "unauthorized"}, status=401)
         return False
 
@@ -124,6 +174,30 @@ class _Handler(BaseHTTPRequestHandler):
             except (ValueError, RecursionError):
                 return None
         return None
+
+    def _read_board_json_body(self) -> tuple[dict | None, int | None, str | None]:
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None or raw_len == "":
+            length = 0
+        else:
+            try:
+                length = int(raw_len)
+                if length < 0:
+                    raise ValueError()
+            except ValueError:
+                return None, 400, "invalid Content-Length"
+        if length > _MAX_BOARD_BODY_BYTES:
+            return None, 413, "request body too large"
+        if length == 0:
+            return {}, None, None
+        raw = self.rfile.read(length)
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None, 400, "invalid JSON body"
+        if not isinstance(parsed, dict):
+            return None, 400, "JSON body must be an object"
+        return parsed, None, None
 
     def _parse_path(self) -> tuple[str, dict]:
         parsed = urlparse(self.path)
@@ -153,6 +227,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json({"sessions": self.server.storage.sessions.list_sessions()})
         elif path == "/api/events":
             self._handle_sse()
+        elif path == "/api/board/items":
+            self._handle_board_list(query)
         elif path == "/api/debug/memory/session":
             self._handle_debug_session(query)
         elif path == "/api/debug/memory/sessions":
@@ -184,6 +260,9 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._authorized():
             return
         path, _query = self._parse_path()
+        if path == "/api/board/items":
+            self._handle_board_create()
+            return
         if path not in ("/api/chat", "/api/reset"):
             self._send_json({"error": f"unknown path: {path}"}, status=404)
             return
@@ -196,6 +275,100 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             self._handle_reset(body)
 
+    def do_PATCH(self) -> None:
+        if not self._authorized():
+            return
+        path, _query = self._parse_path()
+        match = _BOARD_ITEM_PATH_RE.match(path)
+        if match:
+            self._handle_board_update(match.group(1))
+        elif path.startswith("/api/board/items/"):
+            self._send_json({"error": "invalid item id"}, status=400)
+        else:
+            self._send_json({"error": f"unknown path: {path}"}, status=404)
+
+    def do_DELETE(self) -> None:
+        if not self._authorized():
+            return
+        path, _query = self._parse_path()
+        match = _BOARD_ITEM_PATH_RE.match(path)
+        if match:
+            self._handle_board_delete(match.group(1))
+        elif path.startswith("/api/board/items/"):
+            self._send_json({"error": "invalid item id"}, status=400)
+        else:
+            self._send_json({"error": f"unknown path: {path}"}, status=404)
+
+    def _require_notes_store(self):
+        store = self.server.notes_store
+        if store is None:
+            self._send_json({"error": "board store unavailable"}, status=503)
+            return None
+        return store
+
+    def _handle_board_list(self, query: dict) -> None:
+        store = self._require_notes_store()
+        if store is None:
+            return
+        try:
+            payload = store.list_items(
+                kind=query.get("kind") or None,
+                status=query.get("status") or None,
+                priority=query.get("priority") or None,
+                tag=query.get("tag") or None,
+                q=query.get("q") or None,
+            )
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, status=400)
+            return
+        self._send_json(payload)
+
+    def _handle_board_create(self) -> None:
+        store = self._require_notes_store()
+        if store is None:
+            return
+        body, err_status, err_msg = self._read_board_json_body()
+        if err_status is not None:
+            self._send_json({"error": err_msg}, status=err_status)
+            return
+        try:
+            data = BoardItemCreate.model_validate(body)
+        except ValidationError as exc:
+            msg = exc.errors()[0].get("msg", "invalid payload") if exc.errors() else str(exc)
+            self._send_json({"error": msg}, status=400)
+            return
+        item = store.create_item(data)
+        self._send_json({"item": item.model_dump(mode="json")}, status=201)
+
+    def _handle_board_update(self, item_id: str) -> None:
+        store = self._require_notes_store()
+        if store is None:
+            return
+        body, err_status, err_msg = self._read_board_json_body()
+        if err_status is not None:
+            self._send_json({"error": err_msg}, status=err_status)
+            return
+        try:
+            patch = BoardItemUpdate.model_validate(body)
+        except ValidationError as exc:
+            msg = exc.errors()[0].get("msg", "invalid payload") if exc.errors() else str(exc)
+            self._send_json({"error": msg}, status=400)
+            return
+        item = store.update_item(item_id, patch)
+        if item is None:
+            self._send_json({"error": "item not found"}, status=404)
+            return
+        self._send_json({"item": item.model_dump(mode="json")})
+
+    def _handle_board_delete(self, item_id: str) -> None:
+        store = self._require_notes_store()
+        if store is None:
+            return
+        if not store.delete_item(item_id):
+            self._send_json({"error": "item not found"}, status=404)
+            return
+        self._send_json({"deleted": True, "id": item_id})
+
     def _handle_chat(self, body: dict) -> None:
         if not isinstance(body.get("text"), str) or not body["text"].strip():
             self._send_json({"error": "text 不能为空"}, status=400)
@@ -207,9 +380,13 @@ class _Handler(BaseHTTPRequestHandler):
             return
         event = channel.parse_to_InboundEvent(body)
         reply = gateway.ask(event)
+        meta = reply.metadata or {}
         self._send_json({
             "reply": reply.text,
-            "error": (reply.metadata or {}).get("error"),
+            "error": meta.get("error"),
+            "session_id": meta.get("session_id"),
+            "turn_id": meta.get("turn_id"),
+            "session_key": meta.get("session_key"),
         })
 
     def _handle_reset(self, body: dict) -> None:
@@ -219,8 +396,14 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json({"error": "frontier channel 未注册"}, status=500)
             return
         reply = gateway.ask(channel.parse_to_InboundEvent({**body, "text": "/new"}))
-        payload = {"reply": reply.text}
-        if error := reply.metadata.get("error"):
+        meta = reply.metadata or {}
+        payload = {
+            "reply": reply.text,
+            "session_id": meta.get("session_id"),
+            "turn_id": meta.get("turn_id"),
+            "session_key": meta.get("session_key"),
+        }
+        if error := meta.get("error"):
             payload["error"] = error
         self._send_json(payload)
 
@@ -513,6 +696,7 @@ class FrontierHttpServer(ThreadingHTTPServer):
         port: int = 8000,
         *,
         storage=None,
+        notes_store=None,
         perception_trace=None,
         memory=None,
         request_contexts=None,
@@ -526,6 +710,7 @@ class FrontierHttpServer(ThreadingHTTPServer):
             raise ValueError(f"监听非本机地址 {host} 时必须配置 api_token")
         self.config = config or ObservabilityConfig()
         self.storage = storage
+        self.notes_store = notes_store
         self.perception_trace = perception_trace
         self.memory = memory
         self.request_contexts = request_contexts
