@@ -40,11 +40,15 @@ def _terms(query: str, *, unique: bool = True, config=None) -> tuple[str, ...]:
     for part in re.split(r"([a-z]:/[a-z0-9_./+#-]+|[a-z0-9_./+#-]+)", normalized):
         if not part:
             continue
-        pieces = (
-            [part]
-            if re.fullmatch(r"(?:[a-z]:/)?[a-z0-9_./+#-]+", part)
-            else jieba.lcut_for_search(part, HMM=config.tokenizer_hmm)
-        )
+        is_ascii_ident = bool(re.fullmatch(r"(?:[a-z]:/)?[a-z0-9_./+#-]+", part))
+        if is_ascii_ident:
+            pieces = [part]
+            # 复合路径/错误码/下划线标识符额外拆出子词（如 artifacts/weekly → artifacts、weekly），同时保留完整原词。
+            if any(sep in part for sep in ("/", "_", "-", ".")):
+                sub_parts = [sub for sub in re.split(r"[/_\-.]+", part) if len(sub) >= 2]
+                pieces.extend(sub_parts)
+        else:
+            pieces = jieba.lcut_for_search(part, HMM=config.tokenizer_hmm)
         for value in pieces:
             value = value.strip()
             if (

@@ -6,6 +6,7 @@ from pathlib import Path
 from collections.abc import Callable, Iterable
 from agent.core.storage.sqlite.markdown_documents import MarkdownDocuments
 from agent.types.memory.document import MemoryManualError
+from agent.types.memory.pipeline import MemorySceneItem
 from agent.types.memory.snapshot import (
     ExperienceEntry, LoadedDocument, MemoryDiagnostic, MemorySnapshot,
 )
@@ -38,7 +39,9 @@ class MemoryContextLoader:
         with recorder.activate(), trace_operation("memory.freeze", inputs={"query": query}) as evidence:
             snapshot = self._freeze(scope, session_id=session_id, query=query, persist=persist)
             evidence["outputs"] = dict(document_count=len(snapshot.documents),
+                pinned_profile_count=len(snapshot.pinned_profiles),
                 pinned_count=len(snapshot.pinned_preferences),
+                scene_count=len(snapshot.scene_entries),
                 selected_count=len(snapshot.experience_entries),
                 diagnostics=[d.model_dump(mode="json") for d in snapshot.diagnostics])
         return snapshot.model_copy(update={"trace_steps": recorder.snapshot().steps})
@@ -65,6 +68,61 @@ class MemoryContextLoader:
                         reason=None if current.snapshot.content.strip() else "empty_content"))
             except (OSError, UnicodeError, MemoryManualError) as exc:
                 diagnostics.append(MemoryDiagnostic(code="memory_document_unreadable", message=f"{source}: {exc!r}"))
+
+        # L3 核心用户画像（profile）常驻加载，对标 TencentDB Agent Memory L3 Persona 层。
+        pinned_profiles: list[ExperienceEntry] = []
+        with trace_operation("memory.pinned_profiles", inputs=dict(
+            limit=self.config.pinned_profile_limit,
+            max_chars=self.config.pinned_profile_max_chars,
+        )) as evidence:
+            if (
+                self._experience_retriever is None
+                or not hasattr(self._experience_retriever, "pinned_profiles")
+                or not is_personal_scope(scope)
+                or self.config.pinned_profile_limit <= 0
+                or self.config.pinned_profile_max_chars <= 0
+            ):
+                profile_hits = ()
+                evidence.update(
+                    status="skipped",
+                    outputs=dict(
+                        reason="disabled" if self.config.pinned_profile_limit <= 0 or self.config.pinned_profile_max_chars <= 0 else "retriever_unavailable",
+                        selected=[],
+                    ),
+                )
+            else:
+                try:
+                    profile_fn = self._experience_retriever.pinned_profiles
+                    kwargs = dict(
+                        limit=self.config.pinned_profile_limit,
+                        max_chars=self.config.pinned_profile_max_chars,
+                    )
+                    if "note" in inspect.signature(profile_fn).parameters:
+                        kwargs["note"] = self.prompts.memory_persona_note
+                    profile_hits = profile_fn(scope, **kwargs)
+                except Exception as exc:
+                    profile_hits = ()
+                    evidence.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+                    diagnostics.append(MemoryDiagnostic(code="memory_pinned_profile_failed", message=str(exc)))
+            for hit in profile_hits:
+                pinned_profiles.append(
+                    ExperienceEntry(
+                        reference=hit.reference,
+                        match_reason=hit.match_reason,
+                        content=hit.content or hit.snippet,
+                        kind=hit.kind or "profile",
+                        card_id=hit.card_id,
+                        revision=hit.revision,
+                    )
+                )
+            evidence["outputs"]["selected"] = [
+                dict(
+                    source_ref=entry.reference,
+                    source_version=str(entry.revision) if entry.card_id and entry.revision else None,
+                    content=entry.render(),
+                )
+                for entry in pinned_profiles
+            ]
 
         pinned: list[ExperienceEntry] = []
         with trace_operation("memory.pinned_preferences", inputs=dict(
@@ -120,7 +178,54 @@ class MemoryContextLoader:
                 for entry in pinned
             ]
 
-        pinned_ids = tuple(entry.card_id for entry in pinned if entry.card_id)
+        # L2 项目与场景紧凑目录（实时由当前有效 L1 卡片聚合，零异步漂移）。
+        scenes: list[MemorySceneItem] = []
+        with trace_operation("memory.scene_index", inputs=dict(
+            limit=self.config.scene_index_limit,
+            max_chars=self.config.scene_index_max_chars,
+        )) as evidence:
+            if (
+                self._experience_retriever is None
+                or not hasattr(self._experience_retriever, "scene_index")
+                or not is_personal_scope(scope)
+                or self.config.scene_index_limit <= 0
+                or self.config.scene_index_max_chars <= 0
+            ):
+                scene_items = ()
+                evidence.update(
+                    status="skipped",
+                    outputs=dict(
+                        reason="disabled" if self.config.scene_index_limit <= 0 or self.config.scene_index_max_chars <= 0 else "retriever_unavailable",
+                        selected=[],
+                    ),
+                )
+            else:
+                try:
+                    scene_fn = self._experience_retriever.scene_index
+                    kwargs = dict(
+                        limit=self.config.scene_index_limit,
+                        max_chars=self.config.scene_index_max_chars,
+                    )
+                    if "note" in inspect.signature(scene_fn).parameters:
+                        kwargs["note"] = self.prompts.memory_scenes_note
+                    scene_items = scene_fn(scope, **kwargs)
+                except Exception as exc:
+                    scene_items = ()
+                    evidence.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+                    diagnostics.append(MemoryDiagnostic(code="memory_scene_index_failed", message=str(exc)))
+            scenes.extend(scene_items)
+            evidence["outputs"]["selected"] = [
+                dict(scene_id=item.scene_id, subject=item.subject, content=item.render())
+                for item in scenes
+            ]
+
+        pinned_ids = tuple(
+            dict.fromkeys(
+                entry.card_id
+                for entry in (*pinned_profiles, *pinned)
+                if entry.card_id
+            )
+        )
         selected = []
         with trace_operation("memory.recall", inputs=dict(query=query, limit=self._experience_limit)) as evidence:
             if self._experience_retriever is None or not query.strip():
@@ -156,5 +261,7 @@ class MemoryContextLoader:
             evidence["outputs"]["selected"] = [dict(source_ref=entry.reference,
                 source_version=versions.get(entry.reference), content=entry.render()) for entry in selected]
         return MemorySnapshot(scope=scope, session_id=session_id, documents=tuple(loaded),
-            pinned_preferences=tuple(pinned), experience_entries=tuple(selected), built_at=self._clock(),
-            diagnostics=tuple(diagnostics), prompts=self.prompts)
+            pinned_profiles=tuple(pinned_profiles), pinned_preferences=tuple(pinned),
+            scene_entries=tuple(scenes), experience_entries=tuple(selected),
+            inline_project_doc_max_chars=self.config.inline_project_doc_max_chars,
+            built_at=self._clock(), diagnostics=tuple(diagnostics), prompts=self.prompts)

@@ -6,7 +6,9 @@ from agent.types.prompt import PromptConfig
 _FENCE_TAGS = (
     "memory-context",
     "memory-layer",
+    "memory-persona",
     "memory-preferences",
+    "memory-scenes",
     "memory-facts",
     "memory-experiences",
 )
@@ -24,9 +26,20 @@ def experience_entry(reference: str, reason: str, content: str) -> str:
     return f"[{reference}; {reason}]\n{content}"
 
 
+def persona_block(entries, *, note=None) -> str:
+    note = PromptConfig().memory_persona_note if note is None else note
+    return "<memory-persona>\n" + note + "\n" + "\n\n".join(entries) + "\n</memory-persona>"
+
+
 def preferences_block(entries, *, note=None) -> str:
     note = PromptConfig().memory_preferences_note if note is None else note
     return "<memory-preferences>\n" + note + "\n" + "\n\n".join(entries) + "\n</memory-preferences>"
+
+
+def scenes_block(entries, *, note=None) -> str:
+    note = PromptConfig().memory_scenes_note if note is None else note
+    sanitized = [sanitize_memory_tags(entry) for entry in entries]
+    return "<memory-scenes>\n" + note + "\n" + "\n".join(sanitized) + "\n</memory-scenes>"
 
 
 def facts_block(entries, *, note=None) -> str:
