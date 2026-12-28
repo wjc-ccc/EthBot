@@ -624,6 +624,7 @@ class MemoryRetriever:
         episodes,
         query: str,
         *,
+        candidate_limit: int | None = None,
         query_vector=_UNSET,
     ) -> tuple[list[tuple], dict[str, float]]:
         """Calibrated BM25 + dense embedding hybrid ranking for L0 verbatim episodes."""
@@ -631,7 +632,7 @@ class MemoryRetriever:
 
         if not episodes or not query.strip():
             return [], {}
-        candidate_limit = self.config.rrf_candidate_limit
+        candidate_limit = self.config.rrf_candidate_limit if candidate_limit is None else candidate_limit
         bm25_ranked = self._episode_index.rank(episodes, query)
         bm25_top = bm25_ranked[:candidate_limit]
         bm25_map: dict[str, tuple[int, float]] = {
@@ -1010,11 +1011,16 @@ class MemoryRetriever:
         requested = {c.payload.get("subject") for c in eligible if _entity_match(c, query)}
         allowed_l1 = [card for card in eligible if _card_subject_allowed(card, requested)]
 
+        cand_limit = (
+            self.config.rrf_list_candidate_limit
+            if intent.wants_list_or_aggregation
+            else self.config.rrf_candidate_limit
+        )
         l1_hybrid: list[tuple[UserMemoryItem, dict]] = []
         l1_raw_vec: dict[str, float] = {}
         if limit > 0 and eligible:
             l1_hybrid, l1_raw_vec = self._rank_hybrid(
-                eligible, query, candidate_limit=self.config.rrf_candidate_limit, query_vector=q_vec
+                eligible, query, candidate_limit=cand_limit, query_vector=q_vec
             )
 
         episodes = ()
@@ -1023,7 +1029,9 @@ class MemoryRetriever:
         if episode_limit > 0 and episode_max_chars > 0:
             episodes = self._load_episodes_readonly(scope, exclude_session_id=exclude_session_id)
             if episodes:
-                l0_pre, l0_raw_vec = self._rank_episodes_hybrid(episodes, query, query_vector=q_vec)
+                l0_pre, l0_raw_vec = self._rank_episodes_hybrid(
+                    episodes, query, candidate_limit=cand_limit, query_vector=q_vec
+                )
 
         # Stage 6a: Joint HippoRAG 2 Entity-Bridge 1-hop Local PPR across allowed L1 cards + L0 episodes
         ppr_scores: dict[str, float] = {}

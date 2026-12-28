@@ -28,7 +28,7 @@ _CHANGE_REASON_RE = re.compile(
 )
 
 _LIST_AGGREGATION_RE = re.compile(
-    r"(\b(what\s+(activities|items|things|events|books|movies|artists|bands|songs|hobbies|"
+    r"(\b(what\s+(?:[\w/-]+\s+)?(activities|items|things|events|books|movies|artists|bands|songs|hobbies|"
     r"places|traits|qualities|sports|classes|workshops|topics|games|pets|animals|foods)\b|"
     r"what\s+do\s+[\w'\s]{1,30}\s+(like|enjoy|love|prefer|do)\b|"
     r"what\s+[\w/\s]{1,25}\s+(has|have|did)\s+[\w'\s]{1,25}\s+(done|seen|bought|visited|tried|attended|participated|read|watched|made)\b|"
@@ -75,8 +75,8 @@ def analyze_query_intent(query: str) -> QueryIntent:
             has_change_or_reason_cue=has_change,
             wants_list_or_aggregation=True,
             wants_recommendation_or_ideas=wants_rec,
-            l1_pool_limit=18,
-            l0_pool_limit=12,
+            l1_pool_limit=22,
+            l0_pool_limit=14,
             ppr_weight_multiplier=1.35,
             preference_boost=1.0,
         )
@@ -88,7 +88,7 @@ def analyze_query_intent(query: str) -> QueryIntent:
             wants_list_or_aggregation=False,
             wants_recommendation_or_ideas=wants_rec,
             l1_pool_limit=16,
-            l0_pool_limit=12,
+            l0_pool_limit=10,
             ppr_weight_multiplier=1.15,
             preference_boost=1.08,
         )

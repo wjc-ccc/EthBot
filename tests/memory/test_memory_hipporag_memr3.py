@@ -310,7 +310,11 @@ def test_memr3_stage1_query_intent_classification():
     i_list = analyze_query_intent("What activities has Melanie done with her family?")
     assert i_list.primary_intent == "multi_hop_list"
     assert i_list.ppr_weight_multiplier > 1.0
-    assert i_list.l1_pool_limit >= 18
+    assert i_list.l1_pool_limit >= 22
+
+    i_traits = analyze_query_intent("What personality traits might Melanie say Caroline has?")
+    assert i_traits.primary_intent == "multi_hop_list"
+    assert i_traits.l0_pool_limit >= 14
 
     i_evo = analyze_query_intent("Why did I discontinue my weekly newsletter?")
     assert i_evo.primary_intent == "evolution_or_reason"
