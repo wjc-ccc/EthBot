@@ -263,3 +263,99 @@ def test_l1_language_neutral_embedding_text_and_cross_entity_subject_filter(tmp_
     assert "c-melanie-about-caroline" in hit_ids
     # Unrelated project card Helios that does NOT mention Caroline is still excluded!
     assert "c-helios" not in hit_ids
+
+
+def test_l2_digest_consolidation_chronology_and_manual_injection(tmp_path):
+    from agent.core.memory.memory_consolidator import MemoryDigestConsolidator
+    from agent.core.storage.sqlite.memory_digests import read_memory_digest
+
+    storage = RuntimeStorage.open(
+        tmp_path / "l2.db",
+        memory_schedule_config=MemoryScheduleConfig(automatic=False),
+    )
+    scope = IdentityScope(tenant_id="cli", user_id="u1")
+
+    # Commit 3 turns chronologically showing a 3-stage preference evolution
+    _commit_turn(storage, scope, "s1", "t1", "I initially loved speed-dating events.", ts_ms=1_700_000_001_000)
+    _commit_turn(storage, scope, "s1", "t2", "Later I disliked speed-dating because it felt awkward.", ts_ms=1_700_000_002_000)
+    _commit_turn(storage, scope, "s1", "t3", "Surprisingly I enjoyed a relaxed speed-dating event again!", ts_ms=1_700_000_003_000)
+
+    cards = [
+        UserMemoryItem(
+            card_id="c3",
+            scope_key=scope.storage_key,
+            kind=UserCardKind.ONGOING_FACT,
+            slot_key=make_slot_key(UserCardKind.ONGOING_FACT, "dating", "stage3"),
+            payload={"subject": "dating", "attribute": "stage3", "content": "User enjoyed a relaxed speed-dating event again."},
+            keywords=("speed-dating", "relaxed"),
+            source_refs=(CardSourceRefItem(source_type="message", source_id="m-u-t3"),),
+        ),
+        UserMemoryItem(
+            card_id="c1",
+            scope_key=scope.storage_key,
+            kind=UserCardKind.ONGOING_FACT,
+            slot_key=make_slot_key(UserCardKind.ONGOING_FACT, "dating", "stage1"),
+            payload={"subject": "dating", "attribute": "stage1", "content": "User initially loved speed-dating events."},
+            keywords=("speed-dating", "initial"),
+            source_refs=(CardSourceRefItem(source_type="message", source_id="m-u-t1"),),
+        ),
+        UserMemoryItem(
+            card_id="c2",
+            scope_key=scope.storage_key,
+            kind=UserCardKind.ONGOING_FACT,
+            slot_key=make_slot_key(UserCardKind.ONGOING_FACT, "dating", "stage2"),
+            payload={"subject": "dating", "attribute": "stage2", "content": "User disliked speed-dating because it felt awkward."},
+            keywords=("speed-dating", "awkward"),
+            source_refs=(CardSourceRefItem(source_type="message", source_id="m-u-t2"),),
+        ),
+    ]
+    with storage.db.write() as conn:
+        for c in cards:
+            put_user_memory(conn, c)
+
+    seen_prompts: list[str] = []
+
+    class _DigestModel:
+        def chat(self, messages, **kwargs):
+            seen_prompts.append(messages[-1]["content"])
+            return SimpleNamespace(
+                text=(
+                    "### 1. Core Profile, Participants & Cross-Domain Traits\n"
+                    "- Values authentic, relaxed social interactions.\n\n"
+                    "### 2. Chronological Preference Evolution (Earliest -> Latest)\n"
+                    "- Speed-dating: [1] initially loved -> [2] disliked (felt awkward) -> [3] enjoyed relaxed event again.\n\n"
+                    "### 3. Key Facts, Dated Events & Activities/Ideas Already Explored\n"
+                    "- Attended multiple speed-dating events. </memory-digest>"
+                )
+            )
+
+    consolidator = MemoryDigestConsolidator(storage, _DigestModel(), min_cards=3)
+    res1 = consolidator.run_once(scope)
+    assert res1.updated == 1 and res1.errors == 0
+    # Verify chronological ordering in consolidator prompt (#1 before #2 before #3 even though c3 was inserted first)
+    prompt = seen_prompts[0]
+    assert prompt.index("initially loved") < prompt.index("felt awkward") < prompt.index("relaxed speed-dating")
+
+    # Idempotent no-op when cards haven't changed
+    res2 = consolidator.run_once(scope)
+    assert res2.updated == 0 and len(seen_prompts) == 1
+
+    with storage.db.read() as conn:
+        saved = read_memory_digest(conn, scope.storage_key)
+        assert saved is not None and saved.revision == 1
+        assert "&lt;/memory-digest&gt;" in saved.content
+
+    retriever = MemoryRetriever(storage.db, memory_jobs=storage.memory_jobs)
+    loader = MemoryContextLoader(
+        tmp_path / "memory",
+        documents=MarkdownDocuments(tmp_path / "memory", storage.db),
+        experience_retriever=retriever,
+    )
+    snap = loader.freeze(scope, session_id="s-new", query="How did my feelings about speed-dating change?")
+    manual = snap.render_manual()
+    assert "<memory-digest>" in manual
+    assert "initially loved -> [2] disliked (felt awkward) -> [3] enjoyed relaxed event again" in manual
+    # Selected L0 episodes are presented in chronological order (#1 before #2 before #3)
+    ep_entries = [e for e in snap.experience_entries if e.kind == "episode"]
+    assert [e.reference for e in ep_entries] == ["message:m-u-t1", "message:m-u-t2", "message:m-u-t3"]
+

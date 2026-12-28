@@ -106,8 +106,8 @@ class MemoryRetrievalConfig(PolicyConfig):
     vector_min_similarity: float = 0.28
     episode_vector_min_similarity: float = 0.30
     episode_limit: NonNegativeInt = 6
-    episode_max_chars: PositiveInt = 3200
-    query_embedding_timeout_seconds: PositiveFloat = 3.0
+    episode_max_chars: PositiveInt = 4000
+    query_embedding_timeout_seconds: PositiveFloat = 15.0
     result_title_chars: PositiveInt = 120
     keyword_chars: PositiveInt = 80
     keyword_limit: PositiveInt = 8

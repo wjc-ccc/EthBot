@@ -28,6 +28,9 @@ from .document_registry import DOCUMENT_TYPES, DOCUMENT_LAYERS
 logger = logging.getLogger(__name__)
 
 
+_UNSET = object()
+
+
 class MemoryRetriever:
     """只读检索；每次操作都由调用方提供可信的 IdentityScope。"""
 
@@ -37,11 +40,16 @@ class MemoryRetriever:
                  experience_config: MemoryExperienceConfig | None = None, memory_jobs=None,
                  config: MemoryRetrievalConfig | None = None, context_config: MemoryContextConfig | None = None,
                  embedding=None) -> None:
+        from collections import OrderedDict
+        import threading
+
         self.config = config or MemoryRetrievalConfig()
         self.context_config = context_config or MemoryContextConfig()
         self._index = MemoryBM25(config=self.config)
         self._episode_index = EpisodeBM25(config=self.config)
         self._embedding = embedding
+        self._query_vec_cache: OrderedDict[tuple[str, str], tuple[float, ...]] = OrderedDict()
+        self._query_vec_lock = threading.Lock()
         self.db = database
         self._clock = now_ms
         self._jobs=memory_jobs or SqliteMemoryJobs(database,config=experience_config)
@@ -121,15 +129,28 @@ class MemoryRetriever:
     def embed_query(self, query: str) -> tuple[float, ...] | None:
         if self._embedding is None or not query.strip():
             return None
+        model_name = str(getattr(self._embedding, "model", "") or "")
+        cache_key = (model_name, query)
+        with self._query_vec_lock:
+            cached = self._query_vec_cache.get(cache_key)
+            if cached is not None:
+                self._query_vec_cache.move_to_end(cache_key)
+                return cached
         try:
             vectors = self._embedding.embed_batch([query])
             if vectors:
-                return tuple(vectors[0])
+                vec = tuple(vectors[0])
+                with self._query_vec_lock:
+                    self._query_vec_cache[cache_key] = vec
+                    self._query_vec_cache.move_to_end(cache_key)
+                    if len(self._query_vec_cache) > 64:
+                        self._query_vec_cache.popitem(last=False)
+                return vec
         except Exception:
             logger.warning("在线查询向量计算失败，已平滑降级纯 BM25")
         return None
 
-    def recall_with_trace(self, scope, query, *, limit=None, exclude_card_ids=None, query_vector=None):
+    def recall_with_trace(self, scope, query, *, limit=None, exclude_card_ids=None, query_vector=_UNSET):
         limit = self.context_config.experience_limit if limit is None else limit
         hits, candidates = self._recall(
             scope, query, limit=limit, exclude_card_ids=exclude_card_ids, query_vector=query_vector
@@ -142,7 +163,7 @@ class MemoryRetriever:
         query: str,
         *,
         candidate_limit: int | None = None,
-        query_vector: tuple[float, ...] | None = None,
+        query_vector=_UNSET,
     ) -> tuple[list[tuple[UserMemoryItem, dict]], dict[str, float]]:
         """共享 BM25 + Embedding 加权 RRF 混合排序；无合格向量或失败时平滑降级完整 BM25。"""
         if not cards or not query.strip():
@@ -170,7 +191,7 @@ class MemoryRetriever:
                 if model_name and (vector := cached_embedding(card, model_name)) is not None
             ]
             if cached:
-                q_vec = query_vector if query_vector is not None else self.embed_query(query)
+                q_vec = self.embed_query(query) if query_vector is _UNSET else query_vector
                 if q_vec is not None:
                     q_dim = len(q_vec)
                     vec_hits: list[tuple[UserMemoryItem, float]] = []
@@ -250,7 +271,7 @@ class MemoryRetriever:
             return "语义向量项目匹配" if matched_entity else "语义向量匹配"
         return "BM25项目匹配" if matched_entity else "BM25关键词与正文匹配"
 
-    def _recall(self, scope, query, *, limit, exclude_card_ids=None, query_vector=None):
+    def _recall(self, scope, query, *, limit, exclude_card_ids=None, query_vector=_UNSET):
         self._require_scope(scope)
         if not is_personal_scope(scope) or not query.strip() or limit <= 0:
             return (), []
@@ -330,6 +351,9 @@ class MemoryRetriever:
                 explanations.append(row)
                 if reason is None:
                     rows.append((card, row))
+        with self.db.read() as conn:
+            from .memory_digests import card_chronological_key, format_chronological_tag, message_chronology_map
+            msg_chrono = message_chronology_map(conn, scope.storage_key)
         rows.sort(
             key=lambda pair: (
                 -pair[1]["score"],
@@ -346,9 +370,24 @@ class MemoryRetriever:
                 continue
             content = self._experience_text(card)
             reason = self._match_reason(row["retrieval_mode"], row["matched_entity"])
+            order, ts_ms, _ = card_chronological_key(card, msg_chrono)
+            chrono_tag = format_chronological_tag(order, ts_ms)
+            if chrono_tag:
+                reason = f"{reason} | {chrono_tag}"
             row["selected"] = True
             hits.append(self._card_hit(card, score=row["score"], query=query, content=content, reason=reason))
         return tuple(hits), sorted(explanations, key=lambda r: (r["rank"] is None, r["rank"] or 0, r["card_id"]))
+
+    def read_digest(self, scope: IdentityScope) -> str | None:
+        """Read cached L2 consolidated profile & preference-evolution digest for a personal scope."""
+        self._require_scope(scope)
+        if not is_personal_scope(scope):
+            return None
+        from .memory_digests import read_memory_digest
+
+        with self.db.read() as conn:
+            digest = read_memory_digest(conn, scope.storage_key)
+        return digest.content if digest is not None and digest.content.strip() else None
 
     def _load_episodes_readonly(self, scope: IdentityScope, *, exclude_session_id: str | None = None):
         from .memory_episodes import MemoryEpisode, build_episode_texts, query_episodes
@@ -430,7 +469,7 @@ class MemoryRetriever:
         max_chars: int | None = None,
         exclude_session_id: str | None = None,
         covered_message_ids: Iterable[str] = (),
-        query_vector: tuple[float, ...] | None = None,
+        query_vector=_UNSET,
     ) -> tuple[tuple[MemorySearchHit, ...], list[dict], dict]:
         """L0 verbatim episode hybrid retrieval (BM25 + dense embeddings) with Stage 6 dedup/budget packing."""
         from .memory_episodes import cached_episode_embedding
@@ -439,11 +478,11 @@ class MemoryRetriever:
         limit = self.context_config.episode_limit if limit is None else limit
         max_chars = self.context_config.episode_max_chars if max_chars is None else max_chars
         if not is_personal_scope(scope) or not query.strip() or limit <= 0 or max_chars <= 0:
-            return (), [], {"enabled": True, "mode": "l0_l1_provenance_dedup", "input_candidates": 0, "output_candidates": 0, "rerank_changes": 0}
+            return (), [], {"enabled": True, "mode": "l0_l1_entity_chrono_rerank", "input_candidates": 0, "output_candidates": 0, "rerank_changes": 0}
 
         episodes = self._load_episodes_readonly(scope, exclude_session_id=exclude_session_id)
         if not episodes:
-            return (), [], {"enabled": True, "mode": "l0_l1_provenance_dedup", "input_candidates": 0, "output_candidates": 0, "rerank_changes": 0}
+            return (), [], {"enabled": True, "mode": "l0_l1_entity_chrono_rerank", "input_candidates": 0, "output_candidates": 0, "rerank_changes": 0}
 
         candidate_limit = self.config.rrf_candidate_limit
         bm25_ranked = self._episode_index.rank(episodes, query)
@@ -463,7 +502,7 @@ class MemoryRetriever:
                 if model_name and (vec := cached_episode_embedding(ep, model_name)) is not None
             ]
             if cached:
-                q_vec = query_vector if query_vector is not None else self.embed_query(query)
+                q_vec = self.embed_query(query) if query_vector is _UNSET else query_vector
                 if q_vec is not None:
                     q_dim = len(q_vec)
                     vec_hits = []
@@ -516,11 +555,22 @@ class MemoryRetriever:
         pre_rerank.sort(key=lambda row: (-row[1], -row[0].occurred_at, row[0].episode_id))
         pre_order = [row[0].episode_id for row in pre_rerank]
 
-        # Stage 6: provenance-aware redundancy calibration (prefer complementary episodes while keeping verbatim dates/details)
+        # Stage 6: entity-affinity + provenance-aware reranking + chronological presentation
+        query_entities = tuple(
+            dict.fromkeys(
+                tok
+                for tok in re.findall(r"\b[A-Z][a-z]{2,}\b", query)
+                if tok.casefold() not in self.config.stop_terms
+            )
+        )
+        ep_order_map = {ep.episode_id: idx for idx, ep in enumerate(episodes, 1)}
         reranked = []
         for ep, base_score, b_rank, b_score, v_rank, v_score, mode in pre_rerank:
             in_l1 = ep.user_message_id in covered
-            factor = 0.88 if in_l1 else 1.0
+            factor = 0.90 if in_l1 else 1.0
+            if query_entities:
+                ent_hits = sum(1 for ent in query_entities if _contains(ep.search_text, ent))
+                factor *= 1.0 + 0.14 * (ent_hits / len(query_entities))
             final_score = base_score * factor
             reranked.append((ep, final_score, base_score, b_rank, b_score, v_rank, v_score, mode, in_l1))
         reranked.sort(key=lambda row: (-row[1], -row[0].occurred_at, row[0].episode_id))
@@ -528,7 +578,7 @@ class MemoryRetriever:
         rerank_changes = sum(1 for a, b in zip(pre_order, post_order) if a != b)
 
         query_terms = _terms(query, config=self.config)
-        hits: list[MemorySearchHit] = []
+        selected_pairs: list[tuple[int, int, MemorySearchHit]] = []
         candidates: list[dict] = []
         seen_texts: set[str] = set()
         used_chars = 0
@@ -538,39 +588,45 @@ class MemoryRetriever:
             selected = False
             if norm_disp in seen_texts:
                 exclusion_reason = "duplicate_episode"
-            elif len(hits) >= limit:
+            elif len(selected_pairs) >= limit:
                 exclusion_reason = "limit"
-            elif used_chars + len(ep.display_text) + 64 > max_chars and hits:
+            elif used_chars + len(ep.display_text) + 64 > max_chars and selected_pairs:
                 exclusion_reason = "char_budget"
             else:
                 seen_texts.add(norm_disp)
                 used_chars += len(ep.display_text) + 64
                 selected = True
-                reason = (
+                ep_seq = ep_order_map.get(ep.episode_id, 0)
+                base_reason = (
                     "L0原话混合检索" if mode == "hybrid"
                     else "L0原话语义向量匹配" if mode == "vector"
                     else "L0原话BM25匹配"
                 )
-                hits.append(
-                    MemorySearchHit(
-                        reference="message:" + ep.user_message_id,
-                        source="history",
-                        title="历史对话原文",
-                        snippet=_excerpt(
-                            ep.display_text,
-                            query_terms,
-                            limit=self.config.snippet_chars,
-                            leading_chars=self.config.snippet_leading_chars,
+                reason = f"{base_reason} | #{ep_seq}" if ep_seq else base_reason
+                selected_pairs.append(
+                    (
+                        ep.occurred_at,
+                        ep_seq,
+                        MemorySearchHit(
+                            reference="message:" + ep.user_message_id,
+                            source="history",
+                            title="历史对话原文",
+                            snippet=_excerpt(
+                                ep.display_text,
+                                query_terms,
+                                limit=self.config.snippet_chars,
+                                leading_chars=self.config.snippet_leading_chars,
+                            ),
+                            matched_keywords=tuple(t for t in query_terms if _contains(ep.search_text, t)),
+                            evidence_refs=tuple("message:" + mid for mid in ep.source_message_ids),
+                            score=float(score),
+                            created_at=ep.occurred_at / 1000.0,
+                            kind="episode",
+                            content=ep.display_text,
+                            match_reason=reason,
+                            card_id=None,
+                            revision=None,
                         ),
-                        matched_keywords=tuple(t for t in query_terms if _contains(ep.search_text, t)),
-                        evidence_refs=tuple("message:" + mid for mid in ep.source_message_ids),
-                        score=float(score),
-                        created_at=ep.occurred_at / 1000.0,
-                        kind="episode",
-                        content=ep.display_text,
-                        match_reason=reason,
-                        card_id=None,
-                        revision=None,
                     )
                 )
             candidates.append(
@@ -594,9 +650,13 @@ class MemoryRetriever:
                 )
             )
 
+        # Present selected L0 episodes in chronological order (earliest -> latest) for timeline clarity
+        selected_pairs.sort(key=lambda item: (item[0], item[1]))
+        hits = [item[2] for item in selected_pairs]
+
         stage6_meta = {
             "enabled": True,
-            "mode": "l0_l1_provenance_dedup",
+            "mode": "l0_l1_entity_chrono_rerank",
             "input_candidates": len(pre_rerank),
             "output_candidates": len(reranked),
             "rerank_changes": rerank_changes,

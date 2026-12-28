@@ -200,6 +200,16 @@ class MemoryContextLoader:
             versions = {entry.reference: str(entry.revision) for entry in selected if entry.card_id and entry.revision}
             evidence["outputs"]["selected"] = [dict(source_ref=entry.reference,
                 source_version=versions.get(entry.reference), content=entry.render()) for entry in selected]
+        digest = None
+        if (
+            self._experience_retriever is not None
+            and is_personal_scope(scope)
+            and hasattr(self._experience_retriever, "read_digest")
+        ):
+            try:
+                digest = self._experience_retriever.read_digest(scope)
+            except Exception as exc:
+                diagnostics.append(MemoryDiagnostic(code="memory_digest_failed", message=str(exc)))
         return MemorySnapshot(scope=scope, session_id=session_id, documents=tuple(loaded),
-            pinned_preferences=tuple(pinned), experience_entries=tuple(selected), built_at=self._clock(),
+            pinned_preferences=tuple(pinned), digest=digest, experience_entries=tuple(selected), built_at=self._clock(),
             diagnostics=tuple(diagnostics), prompts=self.prompts)

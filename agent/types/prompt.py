@@ -28,6 +28,27 @@ class PromptConfig(PolicyConfig):
     memory_episodes_note: str = (
         "以下是检索命中的相关历史对话原文片段（含时间与上下文），可用于核对精确日期、细节、偏好变化原因以及此前已讨论过的内容。"
     )
+    memory_digest_note: str = (
+        "以下是按时间顺序整合的 L2 个人画像、完整偏好演进时间线与已探索经历摘要（按最早到最新排序，用于把握全局画像、完整变化历程与跨场景推理）。"
+    )
+    memory_digest_prompt: str = """You are an L2 Long-Term Memory Consolidator for a personal AI assistant.
+Your task is to synthesize a chronologically ordered list of L1 memory cards into a concise, high-density, structured L2 Personal Memory Digest (strictly <= 3200 characters).
+
+Rules:
+1. Language Preservation: Write in the same primary language as the input cards (English input -> English digest; Chinese input -> Chinese digest).
+2. Grounded Facts Only: Include ONLY facts, preferences, events, dates, reasons, and traits explicitly supported by the input cards. Never invent details or credentials.
+3. Preserve COMPLETE Chronological Trajectories: The input cards are ordered earliest (#1) to latest (#N). Whenever a preference, attitude, habit, or plan evolved across multiple stages (e.g., initially liked -> later disliked/stopped -> later tried again/switched), you MUST preserve EVERY stage in chronological order along with the specific reason for each shift! Never collapse a multi-stage trajectory into only the final state.
+4. Preserve Multi-Hop & Specific Details: Keep specific names, dates, hobbies, family members/counts, places, artists/books/workshops, and specific strategies/activities already tried or discussed so the assistant can recall them and avoid repeating already-tried suggestions.
+5. Output ONLY the clean structured digest in these 3 concise sections (no preamble or meta-commentary):
+
+### 1. Core Profile, Participants & Cross-Domain Traits
+- Durable identity, background, family/relationships, personality traits, communication/learning style, values, and coping habits.
+
+### 2. Chronological Preference Evolution (Earliest -> Latest)
+- <Topic>: [Stage 1] -> [Stage 2 (reason)] -> [Latest stage (reason)]
+
+### 3. Key Facts, Dated Events & Activities/Ideas Already Explored
+- Grouped concise bullets of dated events, specific items/people/places mentioned, and concrete activities/strategies/ideas already tried or explored."""
     system_prompt: str = """## 身份
 你是一个友好的私人助理，用户问什么你就回答什么，措辞完善。
 回顾历史时，结合仍有效的明确事实与较新更正，保留适用条件和真实成败。

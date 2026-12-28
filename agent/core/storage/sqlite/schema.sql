@@ -318,3 +318,13 @@ CREATE TABLE IF NOT EXISTS memory_episodes (
 
 CREATE INDEX IF NOT EXISTS idx_memory_episodes_scope ON memory_episodes(scope_key, occurred_at DESC);
 
+CREATE TABLE IF NOT EXISTS memory_digests (
+    scope_key TEXT PRIMARY KEY,
+    content TEXT NOT NULL,
+    source_card_count INTEGER NOT NULL DEFAULT 0,
+    source_fingerprint TEXT NOT NULL DEFAULT '',
+    revision INTEGER NOT NULL DEFAULT 1,
+    updated_at INTEGER NOT NULL
+);
+
+

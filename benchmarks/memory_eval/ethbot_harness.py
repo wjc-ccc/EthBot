@@ -85,8 +85,10 @@ _INGESTION_SOURCE_FILES = (
     "agent/core/memory/memory_claim_evidence.py",
     "agent/core/memory/memory_embedding.py",
     "agent/core/memory/memory_embedding_worker.py",
+    "agent/core/memory/memory_consolidator.py",
     "agent/core/memory/commit.py",
     "agent/core/storage/sqlite/memory_episodes.py",
+    "agent/core/storage/sqlite/memory_digests.py",
     "agent/core/storage/sqlite/memory_review_committer.py",
     "agent/core/storage/sqlite/schema.sql",
     "agent/types/prompt.py",
@@ -273,6 +275,9 @@ def _drain_memory_workers(storage: RuntimeStorage, memory: Memory, *, scope: Ide
 
     embedded_total = 0
     embedding_errors = 0
+    digests_updated = 0
+    from agent.core.memory.memory_consolidator import MemoryDigestConsolidator
+
     for step in memory._worker._maintenance:
         if isinstance(step, MemoryEmbeddingWorker):
             for _ in range(512):
@@ -281,10 +286,14 @@ def _drain_memory_workers(storage: RuntimeStorage, memory: Memory, *, scope: Ide
                 embedding_errors += res.errors
                 if res.embedded == 0:
                     break
+        elif isinstance(step, MemoryDigestConsolidator):
+            res = step.run_once(scope=scope)
+            digests_updated += res.updated
     return {
         "extract_batches_processed": extract_batches,
         "cards_embedded_now": embedded_total,
         "embedding_errors": embedding_errors,
+        "digests_updated": digests_updated,
     }
 
 
@@ -627,7 +636,7 @@ def instrument_8stage_recall(
     )
     final_evs = [ev for _, ev in final_scored_evs]
     pinned_evs = [card_dia_map.get(e.card_id, ()) for e in snapshot.pinned_preferences if e.card_id]
-    combined_evs = [*pinned_evs, *final_evs]
+    combined_evs = [*final_evs, *pinned_evs]
     stage7 = {
         "experience_limit": memory._context._experience_limit,
         "maturity_boosted_count": maturity_boosted,
@@ -681,8 +690,11 @@ def instrument_8stage_recall(
         combined_ctx = (rendered_manual + "\n" + rendered_experience).lower()
         gold_lexical_in_context = gold_answer_text.strip().lower() in combined_ctx
 
+    digest_text = getattr(snapshot, "digest", None) or ""
     stage8 = {
         "pinned_preferences_count": len(snapshot.pinned_preferences),
+        "has_l2_digest": bool(digest_text.strip()),
+        "l2_digest_chars": len(digest_text),
         "recalled_facts_count": len(recalled_facts),
         "recalled_experiences_count": len(recalled_experiences),
         "recalled_episodes_count": len(recalled_episodes),

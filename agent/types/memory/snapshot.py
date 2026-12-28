@@ -78,6 +78,7 @@ class MemorySnapshot(BaseModel):
     diagnostics: tuple[MemoryDiagnostic, ...] = ()
     documents: tuple[LoadedDocument, ...] = ()
     pinned_preferences: tuple[ExperienceEntry, ...] = ()
+    digest: str | None = None
     experience_entries: tuple[ExperienceEntry, ...] = ()
     trace_steps: tuple[MemoryStep, ...] = Field(default=(), exclude=True)
     prompts: PromptConfig = Field(default_factory=PromptConfig, exclude=True)
@@ -96,11 +97,20 @@ class MemorySnapshot(BaseModel):
             note=self.prompts.memory_preferences_note,
         )
 
+    def render_digest(self) -> str | None:
+        from agent.core.memory.experience_rendering import digest_block
+        if not self.digest or not self.digest.strip():
+            return None
+        return digest_block(self.digest.strip(), note=self.prompts.memory_digest_note)
+
     def render_manual(self) -> str:
         sections = [text for _, text in self.document_sections()]
         pinned = self.render_pinned_preferences()
         if pinned:
             sections.append(pinned)
+        digest_section = self.render_digest()
+        if digest_section:
+            sections.append(digest_section)
         prompt = "<memory-context>\n" + self.prompts.memory_context_note
         if sections:
             prompt += "\n\n" + "\n\n".join(sections)

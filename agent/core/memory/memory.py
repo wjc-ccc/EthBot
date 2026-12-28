@@ -98,6 +98,9 @@ class Memory:
                 maintenance.append(MemoryReflection(storage, judge, experience_config, review_config=review))
             if embedding is not None:
                 maintenance.append(MemoryEmbeddingWorker(storage, embedding=embedding, config=experience_config))
+        if memory_model is not None:
+            from .memory_consolidator import MemoryDigestConsolidator
+            maintenance.append(MemoryDigestConsolidator(storage, memory_model))
 
         extractor = MemoryExtractor(memory_model, storage.memory, embedding=embedding)
         reviewer = MemoryBatchReviewer(extractor, validator=MemoryValidator())

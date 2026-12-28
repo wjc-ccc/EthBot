@@ -46,6 +46,11 @@ def episodes_block(entries, *, note=None) -> str:
     return "<memory-episodes>\n" + note + "\n" + "\n\n".join(entries) + "\n</memory-episodes>"
 
 
+def digest_block(content: str, *, note=None) -> str:
+    note = PromptConfig().memory_digest_note if note is None else note
+    return "<memory-digest>\n" + note + "\n" + sanitize_memory_tags(content) + "\n</memory-digest>"
+
+
 def experience_content(values) -> str:
     """经验正文从唯一的结构化正文生成。"""
     return "\n".join(
