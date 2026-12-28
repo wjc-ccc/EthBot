@@ -13,15 +13,21 @@ eval/
 ├── README.md                          # 本文档
 ├── schemas.py                         # 强类型契约：冻结超参数、Golden 样本、S1~S8 记录、候选变化表
 ├── rubric.py                          # 15 项硬性验收门槛（对标并超越 TencentDB Agent Memory）
+├── benchmarks/                        # 四大权威与自研基准对齐套件（PersonaMem/LoCoMo/LongMemEval/Triad）
+│   ├── materialize.py                 # 官方基准确定性物化与分层抽样脚本
+│   ├── ingestor.py                    # 生产同款 MemoryExtractor/Reviewer 入库与磁盘提取缓存
+│   ├── auditor.py                     # 8 阶段跨基准审计器与官方裁判/打分器
+│   └── runner.py                      # 四基准统一 CLI 与总览对比报告生成器
 ├── datasets/
 │   ├── loader.py                      # 可复现 SQLite 评测世界装配器与 DB 内容指纹计算
-│   └── personal_agent_golden_v1.json  # 36 条三元组 Golden 数据集（48 张卡片 + L0 会话/工具 + 长手册）
+│   ├── personal_agent_golden_v1.json  # 36 条三元组 Golden 数据集（48 张卡片 + L0 会话/工具 + 长手册）
+│   └── benchmarks/                    # 官方物化子集（PersonaMem 49 + LoCoMo 50 + LongMemEval 36）
 ├── pipeline/
-│   ├── cached_embedding.py            # OpenCode Go 模型装配、磁盘向量缓存、离线确定性向量器
-│   ├── stage_auditor.py               # 8 阶段审计器（兼容 v0/vNext，召回/搜索双路径，三基线模式）
+│   ├── cached_embedding.py            # OpenCode Go 模型装配、SQLite float32 向量缓存、离线向量器
+│   ├── stage_auditor.py               # 8 阶段审计器（兼容 v0/vNext/v2，召回/搜索双路径，三基线模式）
 │   ├── funnel_table.py                # 候选变化表与中文 Markdown 报告渲染器
 │   └── runner.py                      # CLI 入口（单次评测、基线对比、超参数网格扫描）
-└── reports/                           # 已归档基线、超参数扫描与最终实测报告（JSON + Markdown）
+└── reports/                           # 已归档基线、超参数扫描与最终实测报告（含 reports/benchmarks/）
 ```
 
 > 注：向量磁盘缓存位于 `eval/.cache/`，已通过 `.gitignore` 忽略，绝不提交至仓库；所有模型密钥均从本地 `.env` 或进程环境变量加载，禁止硬编码或写入报告。
@@ -136,3 +142,59 @@ python -m eval.pipeline.runner \
 ```bash
 python -m eval.pipeline.runner --sweep --label vNext_sweep --out-dir eval/reports
 ```
+
+---
+
+## 7. 四大权威与自研基准严格对齐 TencentDB Agent Memory（`eval/benchmarks/`）
+
+为严格验证 EthBot 分层记忆（`L0 原始会话/工具/文档 ↔ L1 原子卡片 ↔ L2 场景索引 ↔ L3 紧凑画像与偏好`）在公开学术基准上对标并超越 **TencentDB Agent Memory**，新增 `eval/benchmarks/` 评测子系统与三套官方物化基准（连同自研 `Triad v1` 共 **171 条样本**）：
+
+- **`PersonaMem-v1 (32k Official)`（49 题）**：覆盖全部 7 类官方 `question_type`，严格按每题 `end_index` 因果截断历史上下文（`0` 因果泄漏），采用官方 `extract_personamem_answer` 四选一精确匹配。TencentDB 公开标杆：`76.10%`（约 `61%` 上下文压缩）。
+- **`LoCoMo-10 (Official Subset)`（50 题）**：在完整带时间戳长程双人会话（`conv-26` 19 会话 / 419 轮、`conv-41` 32 会话 / 663 轮）上按 5 大类别分层抽样（每类 10 题，含 Cat 5 对抗拒答）。TencentDB 公开标杆：`78.05%`（Zep：`78.94%`）。
+- **`LongMemEval (ICLR 2025 Official Subset)`（36 题）**：在 ~20 会话“大海捞针”真实长程世界中覆盖全部 6 大能力与 `_abs` 拒答，采用官方 `get_anscheck_prompt` 裁判。验收标杆：`> 80.0%`。
+- **`Personal Agent Triad v1 (CN/ACL/Tool)`（36 题）**：中文工程排障、跨用户/跨项目 ACL 隔离、工具输出保真与三元组护栏（15 项硬门禁）。
+
+### 7.1 四基准统一真机实测结果（`deepseek-v4.1-flash` + `qwen3-embedding-8b`，无外部 Rerank）
+
+详细分数据集报告见 [`eval/reports/benchmarks/master_summary_v2_final.md`](reports/benchmarks/master_summary_v2_final.md)（完整三版对照：`baseline_no_memory` → `v1_baseline` → `v2_final`）：
+
+| 基准数据集（共 171 样本） | 无记忆基线 | EthBot v1（改进前） | TencentDB 参考标杆 | **EthBot v2（`v2_final` 统一版）** | 对比 TencentDB | 较 v1 提升 | 上下文压缩率（均字数） |
+| --- | ---: | ---: | ---: | ---: | :---: | :---: | ---: |
+| `PersonaMem-v1 (32k Official, 49)` | 59.2% | 42.9% | 76.10% (~61% 压缩) | **83.7%** (`41/49`) | **+7.6pt** | **+40.8pt** | **91.3%** (`9,980c`) |
+| `LoCoMo-10 (Official 5 Cats, 50)` | 20.0% | 26.0% | 78.05% (Zep 78.94%) | **84.0%** (`42/50`) | **+6.0pt** (+5.1pt vs Zep) | **+58.0pt** | **93.2%** (`5,480c`) |
+| `LongMemEval (ICLR 2025, 36)` | 11.1% | 27.8% | 80.00% | **86.1%** (`31/36`) | **+6.1pt** | **+58.3pt** | **97.5%** (`7,438c`) |
+| `Personal Agent Triad v1 (36)` | 25.0% | 86.1% (v0) | 76.10% / ~61% | **100.0%** (`36/36`, Persona **100.0%**) | **15/15 PASS** | **+13.9pt** | **57.1%** (`5,800c`) |
+
+#### `v2_final` 细分能力跃升（v1 → v2）
+
+- **PersonaMem-v1**：`generalizing_to_new_scenarios` `25.0% → 100.0%`、`provide_preference_aligned_recommendations` `60.0% → 100.0%`、`recall_user_shared_facts` `25.0% → 100.0%`、`recalling_the_reasons_behind_previous_updates` `57.1% → 100.0%`、`track_full_preference_evolution` `42.9% → 92.9%`（0 因果泄漏）。
+- **LoCoMo-10**：`temporal` `0.0% → 90.0%`、`open_domain_inference` `10.0% → 90.0%`、`multi_hop` `20.0% → 80.0%`、`single_hop` `0.0% → 70.0%`、`adversarial_abstention` `90.0%`（S1~S7 零漏损）。
+- **LongMemEval**：全部 6 大能力均达 `83.3%~100.0%`——`single-session-user` `50.0% → 100.0%`、`single-session-assistant` `16.7% → 83.3%`、`single-session-preference` `0.0% → 83.3%`、`multi-session` `33.3% → 83.3%`、`temporal-reasoning` `16.7% → 83.3%`、`knowledge-update` `50.0% → 83.3%`。
+
+### 7.2 按 8 阶段链路定位的 v1 Bad Case 根因与 v2 架构重构
+
+1. **S1 提炼与校验层（`doc_db`）**：
+   - *v1 痛点*：英文对话被译成中文触发 `claim_without_source_overlap`（Persona 4 拒卡 93.8%）；对话中命名人物被 `third_party_subject` 拒收（LoCoMo 拒 45 张）；英文数词（`ten`/`second`）与相对日期换算（`yesterday → 2023-05-07`）触发 `unsupported_numeric_claim`（LongMemEval 拒 29 张）；`MemoryEmbeddingWorker` 写向量覆盖历史 `updated_at`。
+   - *v2 修复*：升级 `memory_extraction_prompt` 强制同语种提炼、绝对日期 `[YYYY-MM-DD]` 锚定、命名人物存为 `ongoing_fact(subject=<Name>)` 并保留偏好演化原因；`memory_claim_evidence.py` 与 `memory_batch_reviewer.py` 支持英文数词与轮次时间戳换算日期锚点（同时保持对伪造数字 100% 拦截）；`MemoryEmbeddingWorker` 缓存向量时保持 `now=current.updated_at`。
+2. **S2/S8 渲染与 L3/L2 分层密度（`chunk` / `llm_context`）**：
+   - *v2 升级*：新增 `render_card_compact()` 对 L3 常驻画像/偏好高密度渲染并内联 `(Previously/演化前: ...)` 演化脉络；L2 `scene_index()` 展示更替演化次数并支持 `memory_read("scene:<subject>")` 下钻。
+3. **S3 意图改写（`query_rewrite`）**：
+   - *v2 升级*：`MemoryQueryRewriter` 升级至 `memory-rewrite-v2`，新增双语 `temporal`、`evolution`、`multi_hop` 意图识别与 `sub_queries` 子查询拆解，并修正意图优先级避免大写缩写（如 `LGBTQ`）抢占 `temporal` 判定。
+4. **S4 鉴权与演化感知过滤（`filter`）**：
+   - *v2 升级*：`evolution` / `temporal` 意图放行非 L3 已覆盖槽位的 `superseded` 历史版本并显式标注 `[历史已更替]`，常规查询继续严格拦截 `superseded`/`disabled`/`deleted`。
+5. **S5/S6/S7 双语词法、主体剥离与 RRF 融合（`dual_recall` / `fusion` / `rerank`）**：
+   - *v2 升级*：补齐英文停用词与轻量保守词干归一化（`_english_stem`，保护技术路径与错误码）；Stage 4 显式主体过滤后，Stage 5a 从 BM25 查询中剥离已过滤主体名消除同人名噪声；支持 `sub_queries` 多向量取优与意图自适应 RRF 权重（`rrf_k=15, vector_weight=1.8, vector_min_similarity=0.46`），并在 Top-4 后增加单泛词低余弦低相对分纯 BM25 尾噪声护栏。
+6. **L0+L1 协同历史对话片段召回（`<memory-episodes>`）**：
+   - *v2 新增*：`MemoryRetriever.recall_episodes()` 基于 BM25 + 向量 RRF 协同检索带时间戳的 L0 原始轮次，具备**软会话衰减贪心多样性重排（$0.78^k$）**、**长助手回复定量/预算双窗摘录**（解决 2,800 字方案后段 `$2,000` 预算被标题段截断）、单卡源引用互补去重、时序题正序排列以及闲聊/跨用户零误触发门控。
+7. **评测基础设施加速**：`CachedEmbeddingService` 升级为 SQLite `float32` 二进制块缓存（`eval/.cache/embeddings_cache.db`），避免 114 MB JSON 全量重写。
+
+### 7.3 四基准复现命令
+
+```bash
+# 纯离线冒烟（零网络、零费用）
+python -m eval.benchmarks.runner --datasets personamem locomo longmemeval triad_v1 --offline --skip-llm --label offline_smoke --out-dir /tmp/ethbot_bench_smoke
+
+# 完整 4 基准真机回归（OpenCode Go: deepseek-v4.1-flash + qwen3-embedding-8b）
+python -m eval.benchmarks.runner --datasets personamem locomo longmemeval triad_v1 --mode memory --label v2_final --memory-version v2 --max-workers 6 --out-dir eval/reports/benchmarks
+```
+

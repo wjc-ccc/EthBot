@@ -1,0 +1,294 @@
+{
+  "label": "v1_baseline",
+  "mode": "memory",
+  "reports": {
+    "personamem": {
+      "total_samples": 49,
+      "positive_samples": 49,
+      "llm_evaluated": true,
+      "qa_accuracy": 0.42857142857142855,
+      "beats_tencent": false,
+      "l1_extraction_coverage": 1.0,
+      "recall_at_top_n": 1.0,
+      "mrr": 1.0,
+      "context_hit_rate": 1.0,
+      "avg_context_chars": 1287.9795918367347,
+      "avg_full_dump_chars": 116387.20408163265,
+      "avg_compression_ratio": 0.9890360949325747,
+      "causal_leak_count": 0,
+      "drop_stage_histogram": {
+        "doc_db": 0,
+        "chunk": 0,
+        "query_rewrite": 0,
+        "filter": 0,
+        "dual_recall": 0,
+        "fusion": 0,
+        "rerank": 0,
+        "llm_context": 28,
+        "none": 21
+      },
+      "category_breakdown": {
+        "generalizing_to_new_scenarios": {
+          "total": 4,
+          "qa_passed": 1,
+          "qa_accuracy": 0.25,
+          "l1_coverage": 1.0,
+          "recall_at_n": 1.0,
+          "ctx_hit": 1.0,
+          "drops": {
+            "llm_context": 3
+          }
+        },
+        "provide_preference_aligned_recommendations": {
+          "total": 5,
+          "qa_passed": 3,
+          "qa_accuracy": 0.6,
+          "l1_coverage": 1.0,
+          "recall_at_n": 1.0,
+          "ctx_hit": 1.0,
+          "drops": {
+            "llm_context": 2
+          }
+        },
+        "recall_user_shared_facts": {
+          "total": 8,
+          "qa_passed": 2,
+          "qa_accuracy": 0.25,
+          "l1_coverage": 1.0,
+          "recall_at_n": 1.0,
+          "ctx_hit": 1.0,
+          "drops": {
+            "llm_context": 6
+          }
+        },
+        "recalling_facts_mentioned_by_the_user": {
+          "total": 3,
+          "qa_passed": 1,
+          "qa_accuracy": 0.3333333333333333,
+          "l1_coverage": 1.0,
+          "recall_at_n": 1.0,
+          "ctx_hit": 1.0,
+          "drops": {
+            "llm_context": 2
+          }
+        },
+        "recalling_the_reasons_behind_previous_updates": {
+          "total": 7,
+          "qa_passed": 4,
+          "qa_accuracy": 0.5714285714285714,
+          "l1_coverage": 1.0,
+          "recall_at_n": 1.0,
+          "ctx_hit": 1.0,
+          "drops": {
+            "llm_context": 3
+          }
+        },
+        "suggest_new_ideas": {
+          "total": 8,
+          "qa_passed": 4,
+          "qa_accuracy": 0.5,
+          "l1_coverage": 1.0,
+          "recall_at_n": 1.0,
+          "ctx_hit": 1.0,
+          "drops": {
+            "llm_context": 4
+          }
+        },
+        "track_full_preference_evolution": {
+          "total": 14,
+          "qa_passed": 6,
+          "qa_accuracy": 0.42857142857142855,
+          "l1_coverage": 1.0,
+          "recall_at_n": 1.0,
+          "ctx_hit": 1.0,
+          "drops": {
+            "llm_context": 8
+          }
+        }
+      }
+    },
+    "locomo": {
+      "total_samples": 50,
+      "positive_samples": 40,
+      "llm_evaluated": true,
+      "qa_accuracy": 0.26,
+      "beats_tencent": false,
+      "l1_extraction_coverage": 0.15,
+      "recall_at_top_n": 0.1,
+      "mrr": 0.06333333333333332,
+      "context_hit_rate": 0.1,
+      "avg_context_chars": 2190.92,
+      "avg_full_dump_chars": 84037.0,
+      "avg_compression_ratio": 0.972761920506621,
+      "causal_leak_count": 0,
+      "drop_stage_histogram": {
+        "doc_db": 33,
+        "chunk": 0,
+        "query_rewrite": 0,
+        "filter": 2,
+        "dual_recall": 0,
+        "fusion": 0,
+        "rerank": 0,
+        "llm_context": 2,
+        "none": 13
+      },
+      "category_breakdown": {
+        "adversarial_abstention": {
+          "total": 10,
+          "qa_passed": 10,
+          "qa_accuracy": 1.0,
+          "l1_coverage": 1.0,
+          "recall_at_n": 1.0,
+          "ctx_hit": 1.0,
+          "drops": {}
+        },
+        "multi_hop": {
+          "total": 10,
+          "qa_passed": 2,
+          "qa_accuracy": 0.2,
+          "l1_coverage": 0.3,
+          "recall_at_n": 0.2,
+          "ctx_hit": 0.2,
+          "drops": {
+            "doc_db": 7,
+            "filter": 1
+          }
+        },
+        "open_domain_inference": {
+          "total": 10,
+          "qa_passed": 1,
+          "qa_accuracy": 0.1,
+          "l1_coverage": 0.0,
+          "recall_at_n": 0.0,
+          "ctx_hit": 0.0,
+          "drops": {
+            "doc_db": 9
+          }
+        },
+        "single_hop": {
+          "total": 10,
+          "qa_passed": 0,
+          "qa_accuracy": 0.0,
+          "l1_coverage": 0.0,
+          "recall_at_n": 0.0,
+          "ctx_hit": 0.0,
+          "drops": {
+            "doc_db": 10
+          }
+        },
+        "temporal": {
+          "total": 10,
+          "qa_passed": 0,
+          "qa_accuracy": 0.0,
+          "l1_coverage": 0.3,
+          "recall_at_n": 0.2,
+          "ctx_hit": 0.2,
+          "drops": {
+            "doc_db": 7,
+            "llm_context": 2,
+            "filter": 1
+          }
+        }
+      }
+    },
+    "longmemeval": {
+      "total_samples": 36,
+      "positive_samples": 32,
+      "llm_evaluated": true,
+      "qa_accuracy": 0.2777777777777778,
+      "beats_tencent": false,
+      "l1_extraction_coverage": 0.28125,
+      "recall_at_top_n": 0.25,
+      "mrr": 0.21875,
+      "context_hit_rate": 0.25,
+      "avg_context_chars": 2090.5,
+      "avg_full_dump_chars": 297481.75,
+      "avg_compression_ratio": 0.9929547824753535,
+      "causal_leak_count": 0,
+      "drop_stage_histogram": {
+        "doc_db": 22,
+        "chunk": 0,
+        "query_rewrite": 0,
+        "filter": 0,
+        "dual_recall": 1,
+        "fusion": 0,
+        "rerank": 0,
+        "llm_context": 3,
+        "none": 10
+      },
+      "category_breakdown": {
+        "knowledge-update": {
+          "total": 6,
+          "qa_passed": 3,
+          "qa_accuracy": 0.5,
+          "l1_coverage": 0.4,
+          "recall_at_n": 0.4,
+          "ctx_hit": 0.4,
+          "drops": {
+            "doc_db": 3
+          }
+        },
+        "multi-session": {
+          "total": 6,
+          "qa_passed": 2,
+          "qa_accuracy": 0.3333333333333333,
+          "l1_coverage": 0.4,
+          "recall_at_n": 0.4,
+          "ctx_hit": 0.4,
+          "drops": {
+            "doc_db": 3,
+            "llm_context": 1
+          }
+        },
+        "single-session-assistant": {
+          "total": 6,
+          "qa_passed": 1,
+          "qa_accuracy": 0.16666666666666666,
+          "l1_coverage": 0.0,
+          "recall_at_n": 0.0,
+          "ctx_hit": 0.0,
+          "drops": {
+            "doc_db": 5
+          }
+        },
+        "single-session-preference": {
+          "total": 6,
+          "qa_passed": 0,
+          "qa_accuracy": 0.0,
+          "l1_coverage": 0.3333333333333333,
+          "recall_at_n": 0.16666666666666666,
+          "ctx_hit": 0.16666666666666666,
+          "drops": {
+            "llm_context": 1,
+            "doc_db": 4,
+            "dual_recall": 1
+          }
+        },
+        "single-session-user": {
+          "total": 6,
+          "qa_passed": 3,
+          "qa_accuracy": 0.5,
+          "l1_coverage": 0.4,
+          "recall_at_n": 0.4,
+          "ctx_hit": 0.4,
+          "drops": {
+            "doc_db": 3
+          }
+        },
+        "temporal-reasoning": {
+          "total": 6,
+          "qa_passed": 1,
+          "qa_accuracy": 0.16666666666666666,
+          "l1_coverage": 0.2,
+          "recall_at_n": 0.2,
+          "ctx_hit": 0.2,
+          "drops": {
+            "doc_db": 4,
+            "llm_context": 1
+          }
+        }
+      }
+    }
+  },
+  "triad": null
+}

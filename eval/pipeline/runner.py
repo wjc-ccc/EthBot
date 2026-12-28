@@ -277,12 +277,15 @@ def run_benchmark(
             assert tmp_ctx is not None
             active_world = seed_eval_world(loaded, Path(tmp_ctx.name))
 
+        from agent.core.memory.memory_query_rewriter import REWRITE_VERSION
+
+        resolved_mem_ver = memory_version or ("v0" if mode == "memory" else f"baseline_{mode}")
         initial_hp = build_hyperparams(
             run_label=label,
             dataset_version=loaded.dataset_version,
-            memory_version=memory_version or ("v0" if mode == "memory" else f"baseline_{mode}"),
-            chunk_version="memory-chunk-v1" if memory_version == "vNext" else "v0-excerpt-260",
-            rewrite_version="memory-rewrite-v1" if rewrite_mode != "off" else "off",
+            memory_version=resolved_mem_ver,
+            chunk_version="memory-chunk-v1" if resolved_mem_ver not in {"v0", "v1"} else "v0-excerpt-260",
+            rewrite_version=REWRITE_VERSION if rewrite_mode != "off" else "off",
             rewrite_mode=rewrite_mode,
             rewrite_model=(answer_model_name if rewrite_mode == "llm" and not rewrite_model else rewrite_model),
             embedding_model=effective_embed_name,

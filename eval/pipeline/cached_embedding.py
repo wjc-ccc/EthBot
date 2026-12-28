@@ -32,10 +32,13 @@ from agent.types.model import ModelConfig
 logger = logging.getLogger(__name__)
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+import array
+import sqlite3
+
 DEFAULT_OPENCODE_BASE_URL = "https://opencode.ai/inference/go/openai/v1"
 DEFAULT_EMBEDDING_MODEL = "qwen3-embedding-8b"
 DEFAULT_EVAL_LLM_MODEL = "deepseek-v4.1-flash"
-DEFAULT_EMBEDDING_CACHE_PATH = Path(__file__).resolve().parents[1] / ".cache" / "embeddings_cache.json"
+DEFAULT_EMBEDDING_CACHE_PATH = Path(__file__).resolve().parents[1] / ".cache" / "embeddings_cache.db"
 
 # 离线冒烟测试用的轻量双语概念桶，使 --offline 模式在零网络下仍具备基础跨表达相似度。
 _OFFLINE_CONCEPT_BUCKETS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -158,14 +161,73 @@ class CachedEmbeddingService:
         self.max_retries: int = max(0, int(max_retries))
         self.retry_backoff_seconds: float = max(0.0, float(retry_backoff_seconds))
         self._lock = threading.RLock()
-        self._cache: dict[str, dict[str, list[float]]] = {}
+        self._cache: dict[str, dict[str, tuple[float, ...]]] = {}
+        self._use_sqlite: bool = (
+            self.cache_path is not None and self.cache_path.suffix.lower() in {".db", ".sqlite", ".sqlite3"}
+        )
+        self._conn: sqlite3.Connection | None = None
         self.cache_hits: int = 0
         self.cache_misses: int = 0
         self.remote_calls: int = 0
         self._load_cache()
 
+    def _init_sqlite(self) -> sqlite3.Connection:
+        assert self.cache_path is not None
+        if self._conn is None:
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(self.cache_path), check_same_thread=False)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS embeddings ("
+                "model TEXT NOT NULL, digest TEXT NOT NULL, vec BLOB NOT NULL, "
+                "PRIMARY KEY (model, digest))"
+            )
+            conn.commit()
+            self._conn = conn
+        return self._conn
+
+    @staticmethod
+    def _pack_vec(vec: Sequence[float]) -> bytes:
+        return array.array("f", vec).tobytes()
+
+    @staticmethod
+    def _unpack_vec(blob: bytes) -> tuple[float, ...]:
+        arr = array.array("f")
+        arr.frombytes(blob)
+        return tuple(float(v) for v in arr)
+
     def _load_cache(self) -> None:
-        if self.cache_path is None or not self.cache_path.is_file():
+        if self.cache_path is None:
+            return
+        if self._use_sqlite:
+            conn = self._init_sqlite()
+            # 若 SQLite 为空且同目录存在旧版 JSON 缓存，执行一次性自动迁移
+            row_count = conn.execute("SELECT COUNT(*) FROM embeddings").fetchone()[0]
+            legacy_json = self.cache_path.with_suffix(".json")
+            if row_count == 0 and legacy_json.is_file():
+                try:
+                    raw = json.loads(legacy_json.read_text(encoding="utf-8"))
+                    entries = raw.get("entries") if isinstance(raw, dict) and isinstance(raw.get("entries"), dict) else raw
+                    if isinstance(entries, dict):
+                        batch_rows = []
+                        for model_key, bucket in entries.items():
+                            if not isinstance(model_key, str) or not isinstance(bucket, dict):
+                                continue
+                            for digest, vector in bucket.items():
+                                if isinstance(digest, str) and isinstance(vector, list) and vector:
+                                    batch_rows.append((model_key, digest, self._pack_vec(vector)))
+                        if batch_rows:
+                            conn.executemany(
+                                "INSERT OR REPLACE INTO embeddings(model, digest, vec) VALUES (?,?,?)",
+                                batch_rows,
+                            )
+                            conn.commit()
+                            logger.info("已将 %d 条旧 JSON 向量迁移至 SQLite 缓存: %s", len(batch_rows), self.cache_path)
+                except (OSError, json.JSONDecodeError, UnicodeError, TypeError, ValueError):
+                    pass
+            return
+        if not self.cache_path.is_file():
             return
         try:
             raw = json.loads(self.cache_path.read_text(encoding="utf-8"))
@@ -183,14 +245,28 @@ class CachedEmbeddingService:
             model_cache = self._cache.setdefault(model_key, {})
             for digest, vector in bucket.items():
                 if isinstance(digest, str) and isinstance(vector, list) and vector:
-                    model_cache[digest] = vector
+                    model_cache[digest] = tuple(float(v) for v in vector)
 
-    def _save_cache(self) -> None:
+    def _save_cache(self, new_entries: dict[str, tuple[float, ...]] | None = None) -> None:
         if self.cache_path is None:
             return
+        if self._use_sqlite:
+            if not new_entries:
+                return
+            conn = self._init_sqlite()
+            conn.executemany(
+                "INSERT OR REPLACE INTO embeddings(model, digest, vec) VALUES (?,?,?)",
+                [(self.model, digest, self._pack_vec(vec)) for digest, vec in new_entries.items()],
+            )
+            conn.commit()
+            return
         self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        serializable = {
+            m: {d: list(v) for d, v in bucket.items()}
+            for m, bucket in self._cache.items()
+        }
         payload = json.dumps(
-            {"version": 1, "entries": self._cache},
+            {"version": 1, "entries": serializable},
             ensure_ascii=False,
             separators=(",", ":"),
         ).encode("utf-8")
@@ -252,11 +328,23 @@ class CachedEmbeddingService:
 
         with self._lock:
             model_bucket = self._cache.setdefault(self.model, {})
+            if self._use_sqlite:
+                to_check = list({d for d in digests if d not in model_bucket})
+                if to_check:
+                    conn = self._init_sqlite()
+                    for start in range(0, len(to_check), 400):
+                        chunk = to_check[start : start + 400]
+                        marks = ",".join("?" for _ in chunk)
+                        for d, blob in conn.execute(
+                            f"SELECT digest, vec FROM embeddings WHERE model=? AND digest IN ({marks})",
+                            (self.model, *chunk),
+                        ).fetchall():
+                            model_bucket[d] = self._unpack_vec(blob)
             for text, digest in zip(items, digests):
                 cached = model_bucket.get(digest)
                 if cached is not None:
                     self.cache_hits += 1
-                    vec = validate_vector(cached)
+                    vec = cached if isinstance(cached, tuple) else validate_vector(cached)
                     self.dimensions = len(vec)
                     results[digest] = vec
                 else:
@@ -266,18 +354,18 @@ class CachedEmbeddingService:
                         missing_pairs.append((digest, text))
 
         if missing_pairs:
-            new_entries: dict[str, list[float]] = {}
+            new_entries: dict[str, tuple[float, ...]] = {}
             for start in range(0, len(missing_pairs), self.batch_size):
                 batch_slice = missing_pairs[start : start + self.batch_size]
                 batch_vectors = self._call_inner_with_retry([text for _, text in batch_slice])
                 for (digest, _), vec in zip(batch_slice, batch_vectors):
                     results[digest] = vec
-                    new_entries[digest] = list(vec)
+                    new_entries[digest] = vec
 
             with self._lock:
                 model_bucket = self._cache.setdefault(self.model, {})
                 model_bucket.update(new_entries)
-                self._save_cache()
+                self._save_cache(new_entries)
 
         return tuple(results[digest] for digest in digests)
 
