@@ -30,7 +30,11 @@ class Memory:
         root.mkdir(parents=True, exist_ok=True)
 
         # 对话开始时读记忆，模型需要更多内容时再通过工具查询或编辑。
-        self._setup_context(root, Path(project_root), experience_config)
+        try:
+            rewrite_model = model_registry.get()
+        except Exception:
+            rewrite_model = None
+        self._setup_context(root, Path(project_root), experience_config, rewrite_model=rewrite_model)
         self._editor = MemoryEditor(storage.memory, self._documents)
         self._tools = (MemorySearchTool(self), MemoryReadTool(self), MemoryEditTool(self))
 
@@ -41,7 +45,7 @@ class Memory:
         self._worker = self._build_worker(model_registry, experience_config)
         storage.sessions.attach_memory_committer(self)
 
-    def _setup_context(self, root: Path, project_root: Path, experience_config: MemoryExperienceConfig):
+    def _setup_context(self, root: Path, project_root: Path, experience_config: MemoryExperienceConfig, *, rewrite_model=None):
         """自动召回和手动查询使用同一套文档与检索范围。"""
         storage = self._storage
         context_cfg = MemoryContextConfig()
@@ -65,7 +69,7 @@ class Memory:
             storage.db, document_root=root, documents=self._documents,
             allowed_document_paths=(*policy_paths, *project_books),
             experience_config=experience_config, config=retrieval_cfg, context_config=context_cfg,
-            memory_jobs=storage.memory_jobs, embedding=query_embedding,
+            memory_jobs=storage.memory_jobs, embedding=query_embedding, rewrite_model=rewrite_model,
         )
         self._context = MemoryContextLoader(
             root=root, document_registry=storage.documents, documents=self._documents,

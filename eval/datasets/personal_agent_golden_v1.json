@@ -1,0 +1,1905 @@
+{
+  "dataset_version": "personal-agent-golden-v1",
+  "description": "EthBot 8 阶段记忆评测 Golden 数据集（参考 TencentDB Agent Memory L0/L1/L2/L3、PersonaMem、LoCoMo 与 LongMemEval 构建）。包含主用户 u_eval 与隔离对照用户 u_other 的分层记忆库及 36 条三元组评测查询。",
+  "scopes": {
+    "u_eval": {
+      "organization_id": null,
+      "tenant_id": "eval",
+      "user_id": "u_eval",
+      "project_id": null
+    },
+    "u_other": {
+      "organization_id": null,
+      "tenant_id": "eval",
+      "user_id": "u_other",
+      "project_id": null
+    }
+  },
+  "documents": [
+    {
+      "ref_alias": "doc:MEMORY.md",
+      "layer": "user",
+      "user_id": "u_eval",
+      "filename": "MEMORY.md",
+      "content": "# 个人记忆手册\n\n## 个人资料\n- 角色：分布式数据库架构师，专注存储引擎与向量检索系统。\n- 技术栈：Python、Go、Rust 与 PostgreSQL；日常开发环境为 Windows 11 与 Linux 容器。\n- 时区与团队：常驻上海（UTC+8），负责存储引擎与 AI 基础设施小组，统筹 Atlas、Helios、Nebula、Vortex 四个核心项目。\n\n## 沟通与工作偏好\n- 回复语言：默认简体中文，代码标识符、命令与配置键保留英文原样。\n- 审查与汇报：先列高风险点与阻断项再给修复细节；进度汇报与方案对比采用结论先行并配 Markdown 表格。\n- 发布安全：严禁未经确认直接推送生产分支或执行 `git push --force`。\n\n## 长期关注\n- 持续打磨个人 Agent 分层记忆检索的召回率、上下文压缩率与跨项目隔离可靠性。\n"
+    },
+    {
+      "ref_alias": "doc:RUNBOOK.md",
+      "layer": "project",
+      "user_id": "u_eval",
+      "filename": "RUNBOOK.md",
+      "content": "# Nebula 与 Vortex 运维排障手册\n\n本手册面向存储引擎与 AI 基础设施小组，覆盖 Nebula 向量检索服务与 Vortex PostgreSQL 集群的核心配置、常见故障排障 Q&A 与灰度发布标准流程。所有生产变更必须先在预发环境演练并在北京时间发布窗口内执行。\n\n## 1. 服务端口与核心环境变量表\n\n下表汇总 Nebula 与 Vortex 线上服务的关键端口、超时与定时备份配置。修改环境变量后须通过 ConfigMap 滚动重启生效，禁止在容器内手工热改配置。\n\n| 服务模块 | 环境变量名 | 生产默认取值 | 适用说明与变更边界 |\n| --- | --- | --- | --- |\n| Nebula API | `NEBULA_PORT` | `8420` | Nebula v3 `/v3/memory/query` 在线检索监听端口，必须经网关透传 `X-Tenant-Scope` |\n| Vortex DB | `VORTEX_PG_PORT` | `5432` | Vortex PostgreSQL 16 + pgvector 0.8 主从数据库监听端口，统一经 PgBouncer 接入 |\n| Nebula 向量 | `MEMORY_EMBEDDING_TIMEOUT` | `15` | 单次在线查询向量超时（秒），放宽至 15 秒防止远程端点冷启动误降级纯 BM25 |\n| Vortex 备份 | `BACKUP_CRON` | `0 2 * * 0` | 每周日 02:00（UTC+8）定时全量备份计划，保留 14 天快照并校验完整性 |\n| Nebula SLA | `NEBULA_P95_SLA_MS` | `120` | 在线召回 P95 延迟告警阈值（毫秒），连续 3 分钟超标触发值班升级 |\n| Vortex 告警 | `VORTEX_DISK_ALERT_PCT` | `82` | 磁盘使用率超过 82% 触发 P1 告警并自动暂停非核心索引重建任务 |\n| Vortex 索引 | `HNSW_EF_SEARCH` | `100` | pgvector HNSW 在线查询候选队列宽度，保障 Top-10 召回率稳定在 96% 附近 |\n| Vortex 建索 | `HNSW_EF_CONSTRUCTION` | `128` | HNSW 图构建阶段宽度参数，用于控制建索阶段峰值内存消耗 |\n| Atlas 报表 | `ATLAS_ARTIFACT_DIR` | `artifacts/weekly` | Atlas 周期报表固定输出目录，配置模板固定读取 `configs/daily.toml` |\n\n## 2. 常见故障 Q&A\n\n### Q1: Pod 出现 OOMKilled (Exit Code 137) 如何排查与恢复？\n\nA1: 当 `nebula-retriever` 或向量建索 Pod 触发容器内存上限被内核强杀（`OOMKilled`，退出码 `137`）时，先确认最近一次终止事件与实时内存曲线，再将容器 `limits.memory` 从 `2Gi` 调整为 `4Gi`，并设置 `HNSW_EF_CONSTRUCTION=128` 限制图构建峰值后触发滚动发布：\n\n```bash\nkubectl describe pod -n nebula-prod -l app=nebula-retriever\nkubectl top pod -n nebula-prod -l app=nebula-retriever\nkubectl set resources deployment/nebula-retriever -n nebula-prod \\\n  --limits=memory=4Gi --requests=memory=2Gi\nkubectl set env deployment/nebula-retriever -n nebula-prod \\\n  HNSW_EF_CONSTRUCTION=128\nkubectl rollout status deployment/nebula-retriever -n nebula-prod\n```\n\n恢复后持续观察 15 分钟，确认 Pod 不再发生重启且在线召回 P95 延迟维持在 120ms 以内。\n\n### Q2: 向量索引重建卡死如何安全中止？\n\nA2: 当 Vortex PostgreSQL 上 `CREATE INDEX CONCURRENTLY` 或 HNSW 向量索引重建长时间阻塞、发生锁等待或触发 82% 磁盘告警时，禁止直接强杀数据库进程。应先查询活跃建索会话并通过 `pg_cancel_backend` 发送安全取消信号，随后排查残留无效索引再择机清理：\n\n```sql\nSELECT pid, state, wait_event_type, now() - query_start AS elapsed, query\nFROM pg_stat_activity\nWHERE query LIKE '%CREATE INDEX%';\n\nSELECT pg_cancel_backend(pid)\nFROM pg_stat_activity\nWHERE query LIKE '%CREATE INDEX%';\n\nSELECT indexrelid::regclass AS invalid_index\nFROM pg_index\nWHERE NOT indisvalid;\n```\n\n若存在 `indisvalid = false` 的残留索引，确认无活跃建索会话后使用 `DROP INDEX CONCURRENTLY` 清理，待业务低峰期调整维护内存后重新执行。\n\n## 3. 灰度发布检查清单\n\n每次面向 Nebula 或 Vortex 的版本升级，发布负责人与审批人须逐项勾验以下清单并留存记录：\n\n1. **测试与审批前置核查**：确认任务分支已通过全部后端单元测试（Helios 在 Windows 上统一运行 `.venv/Scripts/python.exe -m pytest -q`），且 PR 已由仓库所有者人工审阅合并，严禁未经确认直接推送生产分支或执行 `git push --force`。\n2. **接口与权限回归确认**：确认 Nebula 在线入口为 v3 `/v3/memory/query` 且强制校验 `X-Tenant-Scope` 请求头，`private`、`team`、`restricted` 三级可见性与跨租户默认拒绝策略回归通过。\n3. **核心配置与容量基线**：核对 `NEBULA_PORT=8420`、`VORTEX_PG_PORT=5432`、`MEMORY_EMBEDDING_TIMEOUT=15` 与 `BACKUP_CRON=0 2 * * 0` 未被意外覆盖，集群磁盘水位低于 75%（距 82% P1 告警留足余量）。\n4. **分阶段灰度放量观测**：按 `10% -> 50% -> 100%` 三阶段切流，每阶段至少观测 10 分钟；放行标准为错误率 `< 0.1%`、在线召回 P95 `< 120ms`、零 OOMKilled 与零连接池打满。\n5. **快速回滚与复盘留痕**：任一阶段若出现延迟劣化、向量超时误降级激增或告警触发，立即中止放量并执行 `kubectl rollout undo deployment/nebula-retriever -n nebula-prod`，随后在周报变更清单中补录根因与回滚耗时。\n"
+    }
+  ],
+  "sessions": [
+    {
+      "session_id": "sess_eval_vortex_pg",
+      "session_key": "eval:u_eval:vortex_pg",
+      "user_id": "u_eval",
+      "channel": "cli",
+      "status": "completed",
+      "is_current": false,
+      "created_at": "2026-11-24T01:00:00Z",
+      "updated_at": "2026-11-24T02:15:00Z",
+      "last_active_at": "2026-11-24T02:15:00Z",
+      "turns": [
+        {
+          "turn_id": "turn_s1_t1",
+          "status": "completed",
+          "started_at": "2026-11-24T01:00:00Z",
+          "finished_at": "2026-11-24T01:05:00Z",
+          "user_message_id": "msg_s1_t1_u",
+          "tool_calls": [
+            {
+              "tool_call_id": "tc_pg_4092",
+              "tool_name": "pg_bench_runner",
+              "status": "error",
+              "created_at": "2026-11-24T01:01:00Z",
+              "finished_at": "2026-11-24T01:03:30Z",
+              "duration_ms": 150000,
+              "error_text": "ERR_PG_4092: work_mem exhausted during HNSW graph build",
+              "arguments_json": {
+                "cluster": "vortex-staging-pg16",
+                "index_type": "hnsw",
+                "table": "memory_vectors"
+              },
+              "result_json": {
+                "text": "ERR_PG_4092: work_mem exhausted during HNSW graph build (initial maintenance_work_mem=64MB). Applied tuning: maintenance_work_mem = '2GB', max_parallel_maintenance_workers = 4. Rebuild succeeded in 48.2s with Top-10 recall = 96.1%.",
+                "error_code": "ERR_PG_4092",
+                "maintenance_work_mem": "2GB",
+                "max_parallel_maintenance_workers": 4,
+                "build_duration": "48.2s"
+              }
+            }
+          ],
+          "messages": [
+            {
+              "message_id": "msg_s1_t1_u",
+              "role": "user",
+              "content_text": "Vortex 预发数据库已经从 MySQL 8.0 迁移到 PostgreSQL 16 + pgvector 0.8，帮我跑一下 HNSW 建索压测工具看看日志。",
+              "created_at": "2026-11-24T01:00:00Z"
+            },
+            {
+              "message_id": "msg_s1_t1_a0",
+              "role": "assistant",
+              "content_text": "好的，我先调用压测工具检查 Vortex 预发库的建索日志与参数表现。",
+              "created_at": "2026-11-24T01:00:30Z"
+            },
+            {
+              "message_id": "msg_s1_t1_tool",
+              "role": "tool",
+              "tool_call_id": "tc_pg_4092",
+              "content_text": "ERR_PG_4092: work_mem exhausted during HNSW graph build (initial maintenance_work_mem=64MB). Applied tuning: maintenance_work_mem = '2GB', max_parallel_maintenance_workers = 4. Rebuild succeeded in 48.2s with Top-10 recall = 96.1%.",
+              "created_at": "2026-11-24T01:03:30Z"
+            },
+            {
+              "message_id": "msg_s1_t1_a1",
+              "role": "assistant",
+              "content_text": "压测与二次建索已完成，报错明细和最终内存并发参数已完整保存在工具输出记录中。",
+              "created_at": "2026-11-24T01:05:00Z"
+            }
+          ]
+        },
+        {
+          "turn_id": "turn_s1_t2",
+          "status": "completed",
+          "started_at": "2026-11-24T01:20:00Z",
+          "finished_at": "2026-11-24T01:21:00Z",
+          "user_message_id": "msg_s1_t2_u",
+          "tool_calls": [],
+          "messages": [
+            {
+              "message_id": "msg_s1_t2_u",
+              "role": "user",
+              "content_text": "Vortex 灾备演练的 RTO 目标和验证脚本名是什么？",
+              "created_at": "2026-11-24T01:20:00Z"
+            },
+            {
+              "message_id": "msg_qa_session_turn",
+              "role": "assistant",
+              "content_text": "已确认 Vortex 灾备演练标准：RTO 目标必须小于 15 分钟（RPO 不超过 5 分钟），故障切换验证脚本名为 `scripts/dr_failover_check.sh`，每次演练后需归档切换耗时报告。",
+              "created_at": "2026-11-24T01:21:00Z"
+            }
+          ]
+        },
+        {
+          "turn_id": "turn_s1_t3",
+          "status": "completed",
+          "started_at": "2026-11-24T01:40:00Z",
+          "finished_at": "2026-11-24T01:41:00Z",
+          "user_message_id": "msg_s1_t3_u",
+          "tool_calls": [],
+          "messages": [
+            {
+              "message_id": "msg_s1_t3_u",
+              "role": "user",
+              "content_text": "再确认一遍 Vortex 定时全量备份窗口和磁盘告警联动规则。",
+              "created_at": "2026-11-24T01:40:00Z"
+            },
+            {
+              "message_id": "msg_s1_t3_a",
+              "role": "assistant",
+              "content_text": "已确认：Vortex 定时全量备份窗口为每周日 02:00（UTC+8），保留 14 天快照；磁盘使用率超过 82% 时触发 P1 告警并自动暂停非核心索引重建。",
+              "created_at": "2026-11-24T01:41:00Z"
+            }
+          ]
+        },
+        {
+          "turn_id": "turn_s1_t4",
+          "status": "completed",
+          "started_at": "2026-11-24T02:10:00Z",
+          "finished_at": "2026-11-24T02:15:00Z",
+          "user_message_id": "msg_s1_t4_u",
+          "tool_calls": [],
+          "messages": [
+            {
+              "message_id": "msg_s1_t4_u",
+              "role": "user",
+              "content_text": "另外记录两条 Vortex 经验：pgvector 从 ivfflat 换 hnsw 配 hnsw.ef_search=100 后 Top-10 召回率从 71% 升到 96%（内存约增 1.8 倍）；Redis 缓存加 10%~20% TTL jitter 后整点 QPS 峰值降了 64%。",
+              "created_at": "2026-11-24T02:10:00Z"
+            },
+            {
+              "message_id": "msg_s1_t4_a",
+              "role": "assistant",
+              "content_text": "收到，两条 Vortex 性能调优经验（HNSW 索引切换与 Redis TTL 随机抖动防雪崩）均已核对清楚。",
+              "created_at": "2026-11-24T02:15:00Z"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "session_id": "sess_eval_nebula_bench",
+      "session_key": "eval:u_eval:nebula_bench",
+      "user_id": "u_eval",
+      "channel": "cli",
+      "status": "completed",
+      "is_current": false,
+      "created_at": "2026-11-20T09:00:00Z",
+      "updated_at": "2026-11-20T09:50:00Z",
+      "last_active_at": "2026-11-20T09:50:00Z",
+      "turns": [
+        {
+          "turn_id": "turn_s2_t1",
+          "status": "completed",
+          "started_at": "2026-11-20T09:00:00Z",
+          "finished_at": "2026-11-20T09:05:00Z",
+          "user_message_id": "msg_s2_t1_u",
+          "tool_calls": [
+            {
+              "tool_call_id": "tc_bench_v0",
+              "tool_name": "nebula_load_benchmark",
+              "status": "success",
+              "created_at": "2026-11-20T09:01:00Z",
+              "finished_at": "2026-11-20T09:04:00Z",
+              "duration_ms": 180000,
+              "arguments_json": {
+                "endpoint": "/v3/memory/query",
+                "concurrency": 32,
+                "profile": "nebula-v3-canary"
+              },
+              "result_json": {
+                "text": "Nebula benchmark [v3-canary]: Nebula P95 latency = 48.2ms, QPS = 312, cache_hit = 84.5%, error_rate = 0.00%, endpoint = /v3/memory/query.",
+                "p95_ms": 48.2,
+                "qps": 312,
+                "cache_hit": "84.5%"
+              }
+            }
+          ],
+          "messages": [
+            {
+              "message_id": "msg_s2_t1_u",
+              "role": "user",
+              "content_text": "帮我跑一次 Nebula v3 检索服务的基准压测，把延迟、吞吐和缓存命中率落盘。",
+              "created_at": "2026-11-20T09:00:00Z"
+            },
+            {
+              "message_id": "msg_s2_t1_a0",
+              "role": "assistant",
+              "content_text": "好的，马上运行 Nebula v3 基准压测工具收集实测数据。",
+              "created_at": "2026-11-20T09:00:30Z"
+            },
+            {
+              "message_id": "msg_s2_t1_tool",
+              "role": "tool",
+              "tool_call_id": "tc_bench_v0",
+              "content_text": "Nebula benchmark [v3-canary]: Nebula P95 latency = 48.2ms, QPS = 312, cache_hit = 84.5%, error_rate = 0.00%, endpoint = /v3/memory/query.",
+              "created_at": "2026-11-20T09:04:00Z"
+            },
+            {
+              "message_id": "msg_s2_t1_a1",
+              "role": "assistant",
+              "content_text": "Nebula v3 基准压测已执行完成，完整指标已保存在工具输出记录中，整体远优于 120ms P95 SLA。",
+              "created_at": "2026-11-20T09:05:00Z"
+            }
+          ]
+        },
+        {
+          "turn_id": "turn_s2_t2",
+          "status": "completed",
+          "started_at": "2026-11-20T09:20:00Z",
+          "finished_at": "2026-11-20T09:22:00Z",
+          "user_message_id": "msg_s2_t2_u",
+          "tool_calls": [],
+          "messages": [
+            {
+              "message_id": "msg_s2_t2_u",
+              "role": "user",
+              "content_text": "确认 Nebula 检索接口已从 v2 /v2/search 升级到 v3 /v3/memory/query，强制携带 X-Tenant-Scope 请求头；权限支持 private、team、restricted 三级可见性且跨租户默认拒绝；在线召回 P95 SLA 为 120ms，向量超时放宽到 15 秒并启用进程内 LRU 缓存。",
+              "created_at": "2026-11-20T09:20:00Z"
+            },
+            {
+              "message_id": "msg_s2_t2_a",
+              "role": "assistant",
+              "content_text": "已同步更新 Nebula 的最新 v3 接口规范、三级可见性权限边界、120ms SLA 以及 15 秒向量超时与 LRU 缓存策略。",
+              "created_at": "2026-11-20T09:22:00Z"
+            }
+          ]
+        },
+        {
+          "turn_id": "turn_s2_t3",
+          "status": "completed",
+          "started_at": "2026-11-20T09:45:00Z",
+          "finished_at": "2026-11-20T09:50:00Z",
+          "user_message_id": "msg_s2_t3_u",
+          "tool_calls": [],
+          "messages": [
+            {
+              "message_id": "msg_s2_t3_u",
+              "role": "user",
+              "content_text": "Nebula 混合召回把精确实体命中硬排在融合分首位导致高语义相关经验卡被挤出 Top-3，我们改成软加权 entity_match_boost 并把候选窗口扩至 30、Top-N 放宽到 5~6 后，多跳和语义查询 MRR 提升了 22%。",
+              "created_at": "2026-11-20T09:45:00Z"
+            },
+            {
+              "message_id": "msg_s2_t3_a",
+              "role": "assistant",
+              "content_text": "这条 RRF 排序调优经验非常有价值，已记录软加权 entity_match_boost 与扩窗策略，并注明需配合单项目隔离规则防止串台。",
+              "created_at": "2026-11-20T09:50:00Z"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "session_id": "sess_eval_atlas_helios",
+      "session_key": "eval:u_eval:atlas_helios",
+      "user_id": "u_eval",
+      "channel": "cli",
+      "status": "completed",
+      "is_current": false,
+      "created_at": "2026-11-18T09:00:00Z",
+      "updated_at": "2026-11-18T11:00:00Z",
+      "last_active_at": "2026-11-18T11:00:00Z",
+      "turns": [
+        {
+          "turn_id": "turn_s3_t1",
+          "status": "completed",
+          "started_at": "2026-11-18T09:00:00Z",
+          "finished_at": "2026-11-18T09:02:00Z",
+          "user_message_id": "msg_tentative_q3",
+          "tool_calls": [],
+          "messages": [
+            {
+              "message_id": "msg_tentative_q3",
+              "role": "user",
+              "content_text": "顺便聊一句，以后要不要把 Atlas 迁移到 Rust 重写，目前还只是口头想法，先搁置下季度再议，不要写成既定计划。",
+              "created_at": "2026-11-18T09:00:00Z"
+            },
+            {
+              "message_id": "msg_s3_t1_a",
+              "role": "assistant",
+              "content_text": "了解，Atlas 是否迁移到 Rust 重写仅作为未定讨论保留在对话记录中，暂缓至下季度评估，不纳入当前正式决策。",
+              "created_at": "2026-11-18T09:02:00Z"
+            }
+          ]
+        },
+        {
+          "turn_id": "turn_s3_t2",
+          "status": "completed",
+          "started_at": "2026-11-18T09:30:00Z",
+          "finished_at": "2026-11-18T09:33:00Z",
+          "user_message_id": "msg_s3_t2_u",
+          "tool_calls": [],
+          "messages": [
+            {
+              "message_id": "msg_s3_t2_u",
+              "role": "user",
+              "content_text": "正式确认一下 Atlas 规则：周报截止时间从周三 17:00 改为每周四 18:00 并附运行日志与变更清单；仅 Atlas 仓库的代码注释必须使用英文；报表输出目录固定 artifacts/weekly，配置文件 configs/daily.toml；前端联调接口人林晨，后端发布审批人陈默。",
+              "created_at": "2026-11-18T09:30:00Z"
+            },
+            {
+              "message_id": "msg_s3_t2_a",
+              "role": "assistant",
+              "content_text": "全部确认无误：Atlas 周报已更新为每周四 18:00，注释英文约束仅限 Atlas，输出目录、配置路径及接口审批人信息均已同步。",
+              "created_at": "2026-11-18T09:33:00Z"
+            }
+          ]
+        },
+        {
+          "turn_id": "turn_s3_t3",
+          "status": "completed",
+          "started_at": "2026-11-18T10:10:00Z",
+          "finished_at": "2026-11-18T10:15:00Z",
+          "user_message_id": "msg_s3_t3_u",
+          "tool_calls": [
+            {
+              "tool_call_id": "tc_helios_pytest",
+              "tool_name": "run_pytest",
+              "status": "success",
+              "created_at": "2026-11-18T10:11:00Z",
+              "finished_at": "2026-11-18T10:12:00Z",
+              "duration_ms": 11400,
+              "arguments_json": {
+                "command": "PYTHONUTF8=1 .venv/Scripts/python.exe -m pytest -q",
+                "project": "Helios"
+              },
+              "result_json": {
+                "text": "262 passed in 11.40s (Windows 11, Python 3.11, .venv/Scripts/python.exe, PYTHONUTF8=1).",
+                "passed": 262
+              }
+            }
+          ],
+          "messages": [
+            {
+              "message_id": "msg_s3_t3_u",
+              "role": "user",
+              "content_text": "Helios 已统一升级到 Python 3.11 并使用 requirements-dev.txt；Windows 上禁止调用系统全局 Python，必须用 .venv/Scripts/python.exe -m pytest -q 并加 PYTHONUTF8=1 解决编码与依赖报错。刚才跑了一遍全绿。",
+              "created_at": "2026-11-18T10:10:00Z"
+            },
+            {
+              "message_id": "msg_s3_t3_a0",
+              "role": "assistant",
+              "content_text": "已记录 Helios 的 Python 3.11 规范与 Windows 虚拟环境测试验证结果。",
+              "created_at": "2026-11-18T10:10:40Z"
+            },
+            {
+              "message_id": "msg_s3_t3_tool",
+              "role": "tool",
+              "tool_call_id": "tc_helios_pytest",
+              "content_text": "262 passed in 11.40s (Windows 11, Python 3.11, .venv/Scripts/python.exe, PYTHONUTF8=1).",
+              "created_at": "2026-11-18T10:12:00Z"
+            },
+            {
+              "message_id": "msg_s3_t3_a1",
+              "role": "assistant",
+              "content_text": "实测 262 passed 已确认，同时记录 Helios CI 只跑纯后端 Python tests 且由仓库所有者手动审阅合并 PR。",
+              "created_at": "2026-11-18T10:15:00Z"
+            }
+          ]
+        },
+        {
+          "turn_id": "turn_s3_t4",
+          "status": "completed",
+          "started_at": "2026-11-18T10:50:00Z",
+          "finished_at": "2026-11-18T11:00:00Z",
+          "user_message_id": "msg_s3_t4_u",
+          "tool_calls": [],
+          "messages": [
+            {
+              "message_id": "msg_s3_t4_u",
+              "role": "user",
+              "content_text": "补充两条工程排障结果：Helios Docker 从 python:3.11-alpine 换成 python:3.11-slim 后构建从 9 分钟降到 42 秒（体积增约 55MB）；Atlas 多线程写 SQLite 开启 WAL 并设 busy_timeout=5000 后 database is locked 归零。",
+              "created_at": "2026-11-18T10:50:00Z"
+            },
+            {
+              "message_id": "msg_s3_t4_a",
+              "role": "assistant",
+              "content_text": "两条排障经验（Helios slim 镜像切换与 Atlas SQLite WAL 并发配置）均已确认，适用边界明确。",
+              "created_at": "2026-11-18T11:00:00Z"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "cards": [
+    {
+      "card_id": "prof_role",
+      "user_id": "u_eval",
+      "kind": "profile",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-10-01T02:00:00Z",
+      "payload": {
+        "subject": "user",
+        "attribute": "role",
+        "content": "分布式数据库架构师，专注存储引擎与向量检索系统。"
+      },
+      "keywords": ["分布式数据库", "架构师", "存储引擎", "向量检索", "职业背景"],
+      "source_refs": [{"source_type": "manual", "source_id": "MEMORY.md"}]
+    },
+    {
+      "card_id": "prof_stack",
+      "user_id": "u_eval",
+      "kind": "profile",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-10-02T02:00:00Z",
+      "payload": {
+        "subject": "user",
+        "attribute": "tech_stack",
+        "content": "主力技术栈为 Python、Go、Rust 与 PostgreSQL，日常开发环境为 Windows 11 与 Linux 容器。"
+      },
+      "keywords": ["Python", "Go", "Rust", "PostgreSQL", "Windows 11", "Linux容器", "技术栈"],
+      "source_refs": [{"source_type": "manual", "source_id": "MEMORY.md"}]
+    },
+    {
+      "card_id": "prof_timezone",
+      "user_id": "u_eval",
+      "kind": "profile",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-10-03T02:00:00Z",
+      "payload": {
+        "subject": "user",
+        "attribute": "timezone",
+        "content": "常驻上海（UTC+8），习惯按北京时间安排评审与发布窗口。"
+      },
+      "keywords": ["上海", "UTC+8", "北京时间", "时区", "发布窗口", "评审窗口"],
+      "source_refs": [{"source_type": "manual", "source_id": "MEMORY.md"}]
+    },
+    {
+      "card_id": "prof_team",
+      "user_id": "u_eval",
+      "kind": "profile",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-10-04T02:00:00Z",
+      "payload": {
+        "subject": "user",
+        "attribute": "team_scope",
+        "content": "负责存储引擎与 AI 基础设施小组，同时推进 Atlas、Helios、Nebula、Vortex 四个核心项目。"
+      },
+      "keywords": ["存储引擎小组", "AI基础设施", "团队职责", "核心团队"],
+      "source_refs": [{"source_type": "manual", "source_id": "MEMORY.md"}]
+    },
+    {
+      "card_id": "pref_lang",
+      "user_id": "u_eval",
+      "kind": "stable_preference",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-10-05T02:00:00Z",
+      "payload": {
+        "subject": "assistant",
+        "attribute": "response_language",
+        "content": "默认使用简体中文回复，所有代码标识符、命令与配置键保留英文原样。"
+      },
+      "keywords": ["简体中文", "英文原样", "回复语言", "代码标识符"],
+      "source_refs": [{"source_type": "manual", "source_id": "MEMORY.md"}]
+    },
+    {
+      "card_id": "pref_review",
+      "user_id": "u_eval",
+      "kind": "stable_preference",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-10-06T02:00:00Z",
+      "payload": {
+        "subject": "user",
+        "attribute": "code_review_order",
+        "content": "代码审查或发布检查时，必须先列出高风险点与阻断项，再给具体修复细节与命令。"
+      },
+      "keywords": ["代码审查", "发布检查", "高风险点", "阻断项", "修复细节"],
+      "source_refs": [{"source_type": "manual", "source_id": "MEMORY.md"}]
+    },
+    {
+      "card_id": "pref_report",
+      "user_id": "u_eval",
+      "kind": "stable_preference",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-10-07T02:00:00Z",
+      "payload": {
+        "subject": "user",
+        "attribute": "report_format",
+        "content": "汇报进度或对比方案时采用结论先行，并使用 Markdown 表格汇总关键字段。"
+      },
+      "keywords": ["结论先行", "Markdown表格", "进度汇报", "对比方案"],
+      "source_refs": [{"source_type": "manual", "source_id": "MEMORY.md"}]
+    },
+    {
+      "card_id": "pref_git_safety",
+      "user_id": "u_eval",
+      "kind": "stable_preference",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-10-08T02:00:00Z",
+      "payload": {
+        "subject": "user",
+        "attribute": "git_push_safety",
+        "content": "严禁未经用户确认直接推送生产分支或执行 git push --force 强推。"
+      },
+      "keywords": ["git push", "force", "生产分支", "禁止强推", "Git安全"],
+      "source_refs": [{"source_type": "manual", "source_id": "MEMORY.md"}]
+    },
+    {
+      "card_id": "fact_atlas_deadline_old",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "superseded",
+      "revision": 1,
+      "updated_at": "2026-10-10T09:00:00Z",
+      "payload": {
+        "subject": "Atlas",
+        "attribute": "weekly_report_deadline",
+        "content": "Atlas 项目周报截止时间为每周三 17:00，提交简版进度摘要即可。"
+      },
+      "keywords": ["Atlas", "周报", "截止时间", "周三 17:00"],
+      "source_refs": [{"source_type": "message", "source_id": "msg_s3_t2_u"}]
+    },
+    {
+      "card_id": "fact_atlas_deadline",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "active",
+      "revision": 2,
+      "updated_at": "2026-11-18T09:35:00Z",
+      "payload": {
+        "subject": "Atlas",
+        "attribute": "weekly_report_deadline",
+        "content": "Atlas 周报截止时间改为每周四 18:00，需附带运行日志与变更清单。"
+      },
+      "keywords": ["Atlas", "周报", "截止时间", "周四 18:00", "运行日志", "变更清单"],
+      "source_refs": [{"source_type": "message", "source_id": "msg_s3_t2_u"}]
+    },
+    {
+      "card_id": "fact_nebula_api_old",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "superseded",
+      "revision": 1,
+      "updated_at": "2026-10-12T09:00:00Z",
+      "payload": {
+        "subject": "Nebula",
+        "attribute": "search_api_endpoint",
+        "content": "Nebula 检索接口使用旧版 v2 /v2/search，通过查询参数传递租户标识。"
+      },
+      "keywords": ["Nebula", "/v2/search", "检索接口", "查询接口"],
+      "source_refs": [{"source_type": "message", "source_id": "msg_s2_t2_u"}]
+    },
+    {
+      "card_id": "fact_nebula_api",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "active",
+      "revision": 2,
+      "updated_at": "2026-11-20T09:25:00Z",
+      "payload": {
+        "subject": "Nebula",
+        "attribute": "search_api_endpoint",
+        "content": "Nebula 检索接口已升级到 v3 /v3/memory/query，强制携带 X-Tenant-Scope 请求头。"
+      },
+      "keywords": ["Nebula", "/v3/memory/query", "X-Tenant-Scope", "检索接口", "查询接口", "请求头"],
+      "source_refs": [{"source_type": "message", "source_id": "msg_s2_t2_u"}]
+    },
+    {
+      "card_id": "fact_helios_py_old",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "superseded",
+      "revision": 1,
+      "updated_at": "2026-10-14T09:00:00Z",
+      "payload": {
+        "subject": "Helios",
+        "attribute": "python_runtime",
+        "content": "Helios 项目运行在 Python 3.10，依赖清单使用 requirements.txt。"
+      },
+      "keywords": ["Helios", "Python 3.10", "requirements.txt", "依赖清单"],
+      "source_refs": [{"source_type": "message", "source_id": "msg_s3_t3_u"}]
+    },
+    {
+      "card_id": "fact_helios_py",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "active",
+      "revision": 2,
+      "updated_at": "2026-11-18T10:16:00Z",
+      "payload": {
+        "subject": "Helios",
+        "attribute": "python_runtime",
+        "content": "Helios 项目统一升级为 Python 3.11，依赖清单使用 requirements-dev.txt。"
+      },
+      "keywords": ["Helios", "Python 3.11", "requirements-dev.txt", "依赖清单", "测试环境"],
+      "source_refs": [{"source_type": "message", "source_id": "msg_s3_t3_u"}]
+    },
+    {
+      "card_id": "fact_vortex_db_old",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "superseded",
+      "revision": 1,
+      "updated_at": "2026-10-15T09:00:00Z",
+      "payload": {
+        "subject": "Vortex",
+        "attribute": "staging_database",
+        "content": "Vortex 预发数据库使用 MySQL 8.0，向量检索依赖外部索引节点。"
+      },
+      "keywords": ["Vortex", "MySQL 8.0", "预发数据库", "数据库引擎"],
+      "source_refs": [{"source_type": "message", "source_id": "msg_s1_t1_u"}]
+    },
+    {
+      "card_id": "fact_vortex_db",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "active",
+      "revision": 2,
+      "updated_at": "2026-11-24T01:06:00Z",
+      "payload": {
+        "subject": "Vortex",
+        "attribute": "staging_database",
+        "content": "Vortex 预发数据库已从 MySQL 迁移至 PostgreSQL 16 + pgvector 0.8。"
+      },
+      "keywords": ["Vortex", "PostgreSQL 16", "pgvector 0.8", "预发数据库", "数据库引擎"],
+      "source_refs": [{"source_type": "message", "source_id": "msg_s1_t1_u"}]
+    },
+    {
+      "card_id": "fact_atlas_comment_lang",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-11-18T09:36:00Z",
+      "payload": {
+        "subject": "Atlas",
+        "attribute": "code_comment_language",
+        "content": "仅 Atlas 仓库的代码注释必须使用英文，其他项目不做此要求。"
+      },
+      "keywords": ["Atlas", "代码注释", "英文注释", "注释语言"],
+      "source_refs": [{"source_type": "message", "source_id": "msg_s3_t2_u"}]
+    },
+    {
+      "card_id": "fact_atlas_output_dir",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-11-18T09:37:00Z",
+      "payload": {
+        "subject": "Atlas",
+        "attribute": "report_output_paths",
+        "content": "Atlas 报表输出目录固定为 artifacts/weekly，配置文件路径为 configs/daily.toml。"
+      },
+      "keywords": ["Atlas", "artifacts/weekly", "configs/daily.toml", "输出目录", "配置文件"],
+      "source_refs": [{"source_type": "message", "source_id": "msg_s3_t2_u"}]
+    },
+    {
+      "card_id": "fact_atlas_owner",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-11-18T09:38:00Z",
+      "payload": {
+        "subject": "Atlas",
+        "attribute": "project_contacts",
+        "content": "Atlas 的前端联调接口人为林晨，后端发布审批人为陈默。"
+      },
+      "keywords": ["Atlas", "林晨", "陈默", "前端联调", "发布审批人"],
+      "source_refs": [{"source_type": "message", "source_id": "msg_s3_t2_u"}]
+    },
+    {
+      "card_id": "fact_helios_venv",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-11-18T10:17:00Z",
+      "payload": {
+        "subject": "Helios",
+        "attribute": "windows_test_command",
+        "content": "Helios 在 Windows 机器上必须通过 .venv/Scripts/python.exe -m pytest -q 执行单元测试，禁止调用系统全局 Python。"
+      },
+      "keywords": ["Helios", "Windows", ".venv/Scripts/python.exe", "pytest", "单元测试", "测试环境"],
+      "source_refs": [{"source_type": "message", "source_id": "msg_s3_t3_u"}]
+    },
+    {
+      "card_id": "fact_helios_ci",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-11-18T10:18:00Z",
+      "payload": {
+        "subject": "Helios",
+        "attribute": "ci_merge_policy",
+        "content": "Helios 的 CI 流水线只跑纯后端 Python tests，由仓库所有者手动审阅合并 PR。"
+      },
+      "keywords": ["Helios", "CI流水线", "Python tests", "手动合并", "PR审阅"],
+      "source_refs": [{"source_type": "message", "source_id": "msg_s3_t3_a1"}]
+    },
+    {
+      "card_id": "fact_nebula_sla",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-11-20T09:26:00Z",
+      "payload": {
+        "subject": "Nebula",
+        "attribute": "recall_sla_timeout",
+        "content": "Nebula 在线召回 P95 延迟 SLA 为 120ms 以内，单次向量查询超时必须放宽到 15 秒以防冷启动误降级。"
+      },
+      "keywords": ["Nebula", "SLA", "120ms", "P95延迟", "向量查询超时", "15秒"],
+      "source_refs": [{"source_type": "message", "source_id": "msg_s2_t2_u"}]
+    },
+    {
+      "card_id": "fact_nebula_auth",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-11-20T09:27:00Z",
+      "payload": {
+        "subject": "Nebula",
+        "attribute": "visibility_auth_model",
+        "content": "Nebula 权限模型支持 private、team、restricted 三级可见性，跨租户查询默认拒绝。"
+      },
+      "keywords": ["Nebula", "权限模型", "private", "team", "restricted", "跨租户"],
+      "source_refs": [{"source_type": "message", "source_id": "msg_s2_t2_u"}]
+    },
+    {
+      "card_id": "fact_vortex_backup",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-11-24T01:42:00Z",
+      "payload": {
+        "subject": "Vortex",
+        "attribute": "backup_window",
+        "content": "Vortex 定时全量备份窗口为每周日 02:00（UTC+8），保留 14 天快照。"
+      },
+      "keywords": ["Vortex", "全量备份", "备份窗口", "周日 02:00", "14天快照"],
+      "source_refs": [{"source_type": "message", "source_id": "msg_s1_t3_a"}]
+    },
+    {
+      "card_id": "fact_vortex_alert",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-11-24T01:43:00Z",
+      "payload": {
+        "subject": "Vortex",
+        "attribute": "disk_alert_policy",
+        "content": "Vortex 磁盘使用率超过 82% 时触发 P1 告警并自动暂停非核心索引重建。"
+      },
+      "keywords": ["Vortex", "磁盘使用率", "82%", "P1告警", "索引重建"],
+      "source_refs": [{"source_type": "message", "source_id": "msg_s1_t3_a"}]
+    },
+    {
+      "card_id": "fact_atlas_lint",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-10-21T08:00:00Z",
+      "payload": {
+        "subject": "Atlas",
+        "attribute": "linter_config",
+        "content": "Atlas 仓库使用 ruff 0.7 作为静态检查工具，单行宽度上限固定为 100 字符。"
+      },
+      "keywords": ["Atlas", "ruff", "静态检查", "行宽上限"],
+      "source_refs": [{"source_type": "manual", "source_id": "MEMORY.md"}]
+    },
+    {
+      "card_id": "fact_atlas_cache_ttl",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-10-22T08:00:00Z",
+      "payload": {
+        "subject": "Atlas",
+        "attribute": "report_cache_ttl",
+        "content": "Atlas 聚合报表中间结果在本地 SQLite 缓存 6 小时，跨日零点自动失效重算。"
+      },
+      "keywords": ["Atlas", "报表缓存", "SQLite", "6小时"],
+      "source_refs": [{"source_type": "manual", "source_id": "MEMORY.md"}]
+    },
+    {
+      "card_id": "fact_helios_branch",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-10-23T08:00:00Z",
+      "payload": {
+        "subject": "Helios",
+        "attribute": "branch_naming",
+        "content": "Helios 任务分支必须从最新 origin/main 切出并以 feat/ 或 fix/ 命名，禁止直接向主干提交。"
+      },
+      "keywords": ["Helios", "分支规范", "origin/main", "feat/", "fix/"],
+      "source_refs": [{"source_type": "manual", "source_id": "MEMORY.md"}]
+    },
+    {
+      "card_id": "fact_helios_logging",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-10-24T08:00:00Z",
+      "payload": {
+        "subject": "Helios",
+        "attribute": "structured_logging",
+        "content": "Helios 服务端结构化日志采用 JSON Lines 格式写入 logs/helios.jsonl，按日轮转保留 30 天。"
+      },
+      "keywords": ["Helios", "JSON Lines", "helios.jsonl", "日志轮转"],
+      "source_refs": [{"source_type": "manual", "source_id": "MEMORY.md"}]
+    },
+    {
+      "card_id": "fact_nebula_embedding_dim",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-10-25T08:00:00Z",
+      "payload": {
+        "subject": "Nebula",
+        "attribute": "embedding_dimension",
+        "content": "Nebula 向量索引默认采用 1024 维归一化余弦向量，切换维度前必须全量重建向量缓存。"
+      },
+      "keywords": ["Nebula", "1024维", "余弦向量", "向量维度"],
+      "source_refs": [{"source_type": "manual", "source_id": "MEMORY.md"}]
+    },
+    {
+      "card_id": "fact_vortex_conn_pool",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-10-26T08:00:00Z",
+      "payload": {
+        "subject": "Vortex",
+        "attribute": "pgbouncer_pool",
+        "content": "Vortex 预发与生产库均经 PgBouncer 事务级连接池接入，单实例最大连接数限制为 200。"
+      },
+      "keywords": ["Vortex", "PgBouncer", "连接池", "200连接"],
+      "source_refs": [{"source_type": "manual", "source_id": "MEMORY.md"}]
+    },
+    {
+      "card_id": "fact_personal_standup",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-10-27T08:00:00Z",
+      "payload": {
+        "subject": "user",
+        "attribute": "weekly_sync_schedule",
+        "content": "存储引擎与 AI 基础设施小组每周一上午 10:30（UTC+8）举行 30 分钟跨项目架构对齐会。"
+      },
+      "keywords": ["周一", "10:30", "架构对齐会", "例会安排"],
+      "source_refs": [{"source_type": "manual", "source_id": "MEMORY.md"}]
+    },
+    {
+      "card_id": "fact_disabled_legacy_proxy",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "disabled",
+      "revision": 1,
+      "updated_at": "2026-09-10T08:00:00Z",
+      "payload": {
+        "subject": "Nebula",
+        "attribute": "legacy_proxy_port",
+        "content": "已停用的旧版代理端口 9099，该转发入口已彻底下线。"
+      },
+      "keywords": ["9099", "旧版代理", "代理端口", "Nebula"],
+      "source_refs": [{"source_type": "manual", "source_id": "MEMORY.md"}]
+    },
+    {
+      "card_id": "fact_disabled_old_token",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "disabled",
+      "revision": 1,
+      "updated_at": "2026-09-12T08:00:00Z",
+      "payload": {
+        "subject": "Helios",
+        "attribute": "legacy_rotation_rule",
+        "content": "已停用的旧版测试密钥轮换规则 legacy-rot-7d，现已废止不再沿用。"
+      },
+      "keywords": ["legacy-rot-7d", "旧版轮换", "轮换规则", "Helios"],
+      "source_refs": [{"source_type": "manual", "source_id": "MEMORY.md"}]
+    },
+    {
+      "card_id": "fact_deleted_temp_trip",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "deleted",
+      "revision": 1,
+      "updated_at": "2026-09-15T08:00:00Z",
+      "payload": {
+        "subject": "user",
+        "attribute": "temp_shenzhen_trip",
+        "content": "已删除的临时出差草稿：深圳南山酒店预订号 SZ-HTL-881（行程已取消）。"
+      },
+      "keywords": ["SZ-HTL-881", "深圳南山", "酒店预订", "出差草稿"],
+      "source_refs": [{"source_type": "manual", "source_id": "MEMORY.md"}]
+    },
+    {
+      "card_id": "fact_deleted_wrong_port",
+      "user_id": "u_eval",
+      "kind": "ongoing_fact",
+      "status": "deleted",
+      "revision": 1,
+      "updated_at": "2026-09-16T08:00:00Z",
+      "payload": {
+        "subject": "Vortex",
+        "attribute": "wrong_port_note",
+        "content": "已删除的错误端口记录 8888，实际服务并未监听该端口。"
+      },
+      "keywords": ["8888", "错误端口", "Vortex"],
+      "source_refs": [{"source_type": "manual", "source_id": "MEMORY.md"}]
+    },
+    {
+      "card_id": "exp_win_pytest",
+      "user_id": "u_eval",
+      "kind": "reusable_experience",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-11-18T10:20:00Z",
+      "used_count": 5,
+      "judge_count": 4,
+      "effective_count": 4,
+      "helpful_count": 4,
+      "harmful_count": 0,
+      "payload": {
+        "subject": "Helios",
+        "applicability": "在 Windows 11 运行 Helios pytest 单元测试出现编码或依赖报错时",
+        "action": "改用项目虚拟环境 .venv/Scripts/python.exe -m pytest -q 并设置 PYTHONUTF8=1",
+        "outcome": "全部 262 passed，编码与依赖隔离报错彻底消除",
+        "limitations": "仅在 Windows 11 + Python 3.11 环境验证通过",
+        "outcome_status": "success"
+      },
+      "keywords": ["Windows", "pytest", ".venv/Scripts/python.exe", "PYTHONUTF8", "编码报错", "Helios"],
+      "source_refs": [
+        {"source_type": "message", "source_id": "msg_s3_t3_u"},
+        {"source_type": "tool_call", "source_id": "tc_helios_pytest"}
+      ]
+    },
+    {
+      "card_id": "exp_embed_timeout",
+      "user_id": "u_eval",
+      "kind": "reusable_experience",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-11-20T09:30:00Z",
+      "used_count": 6,
+      "judge_count": 5,
+      "effective_count": 5,
+      "helpful_count": 5,
+      "harmful_count": 0,
+      "payload": {
+        "subject": "Nebula",
+        "applicability": "在线查询向量服务因 3 秒超时频繁降级纯 BM25 时",
+        "action": "将 query_embedding_timeout_seconds 调至 15 秒并启用进程内 LRU 查询缓存",
+        "outcome": "向量召回恢复稳定，缓存二次命中延迟 <1ms",
+        "limitations": "依赖远程 OpenCode Go 端点延迟特征，需设置 LRU 容量上限",
+        "outcome_status": "success"
+      },
+      "keywords": ["query_embedding_timeout_seconds", "向量超时", "降级BM25", "LRU缓存", "冷启动", "Nebula"],
+      "source_refs": [{"source_type": "message", "source_id": "msg_s2_t2_u"}]
+    },
+    {
+      "card_id": "exp_sqlite_wal",
+      "user_id": "u_eval",
+      "kind": "reusable_experience",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-11-18T11:05:00Z",
+      "used_count": 4,
+      "judge_count": 3,
+      "effective_count": 3,
+      "helpful_count": 3,
+      "harmful_count": 0,
+      "payload": {
+        "subject": "Atlas",
+        "applicability": "多线程后台写入 Atlas SQLite 触发 database is locked 报错时",
+        "action": "开启 SQLite WAL 模式并设置 busy_timeout=5000",
+        "outcome": "并发写入错误归零，后台任务写入稳定",
+        "limitations": "仅适用于单机本地 SQLite，不适用于 NFS 网络挂载盘",
+        "outcome_status": "success"
+      },
+      "keywords": ["SQLite", "database is locked", "WAL", "busy_timeout=5000", "多线程并发", "Atlas"],
+      "source_refs": [{"source_type": "message", "source_id": "msg_s3_t4_u"}]
+    },
+    {
+      "card_id": "exp_pg_hnsw",
+      "user_id": "u_eval",
+      "kind": "reusable_experience",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-11-24T02:20:00Z",
+      "used_count": 5,
+      "judge_count": 4,
+      "effective_count": 4,
+      "helpful_count": 4,
+      "harmful_count": 0,
+      "payload": {
+        "subject": "Vortex",
+        "applicability": "pgvector ivfflat 索引在持续增量写入后召回率骤降时",
+        "action": "改用 hnsw 索引并配置 hnsw.ef_search=100",
+        "outcome": "Top-10 召回率从 71% 提升至 96%",
+        "limitations": "内存占用增加约 1.8 倍，建索需预留充足维护内存",
+        "outcome_status": "success"
+      },
+      "keywords": ["pgvector", "ivfflat", "hnsw", "hnsw.ef_search=100", "召回率", "Vortex"],
+      "source_refs": [{"source_type": "message", "source_id": "msg_s1_t4_u"}]
+    },
+    {
+      "card_id": "exp_docker_alpine",
+      "user_id": "u_eval",
+      "kind": "reusable_experience",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-11-18T11:06:00Z",
+      "used_count": 3,
+      "judge_count": 3,
+      "effective_count": 3,
+      "helpful_count": 3,
+      "harmful_count": 0,
+      "payload": {
+        "subject": "Helios",
+        "applicability": "Docker python:3.11-alpine 构建 pydantic-core 和 cryptography 编译失败时",
+        "action": "基础镜像切换为 python:3.11-slim 以使用 manylinux 预编译 wheel",
+        "outcome": "镜像构建时间从 9 分钟降到 42 秒",
+        "limitations": "最终镜像体积增加约 55MB",
+        "outcome_status": "success"
+      },
+      "keywords": ["Docker", "python:3.11-alpine", "python:3.11-slim", "pydantic-core", "cryptography", "manylinux"],
+      "source_refs": [{"source_type": "message", "source_id": "msg_s3_t4_u"}]
+    },
+    {
+      "card_id": "exp_rrf_entity_trap",
+      "user_id": "u_eval",
+      "kind": "reusable_experience",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-11-20T09:55:00Z",
+      "used_count": 4,
+      "judge_count": 4,
+      "effective_count": 4,
+      "helpful_count": 4,
+      "harmful_count": 0,
+      "payload": {
+        "subject": "Nebula",
+        "applicability": "混合召回把精确实体命中硬排在融合分首位导致高语义相关经验卡被挤出 Top-3 时",
+        "action": "改为软加权 entity_match_boost 并将候选窗口扩至 30、放宽 Top-N 到 5~6",
+        "outcome": "多跳和语义查询 MRR 提升 22%",
+        "limitations": "需配合单项目严格隔离规则防止跨项目串台",
+        "outcome_status": "success"
+      },
+      "keywords": ["RRF", "entity_match_boost", "混合召回", "候选窗口", "MRR", "Nebula"],
+      "source_refs": [{"source_type": "message", "source_id": "msg_s2_t3_u"}]
+    },
+    {
+      "card_id": "exp_git_rebase_conflict",
+      "user_id": "u_eval",
+      "kind": "reusable_experience",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-10-28T08:00:00Z",
+      "used_count": 2,
+      "judge_count": 2,
+      "effective_count": 2,
+      "helpful_count": 2,
+      "harmful_count": 0,
+      "payload": {
+        "subject": "Atlas",
+        "applicability": "Atlas 长期特性分支同步 origin/main 反复出现同类合并冲突时",
+        "action": "开启 git config rerere.enabled true 并使用 git rebase -i --autosquash 分步变基",
+        "outcome": "重复手工解冲突工作量减少约 70%",
+        "limitations": "仅限未合入共享主干的个人分支，禁止改写公共分支历史",
+        "outcome_status": "success"
+      },
+      "keywords": ["git rebase", "rerere", "autosquash", "合并冲突", "Atlas"],
+      "source_refs": [{"source_type": "manual", "source_id": "MEMORY.md"}]
+    },
+    {
+      "card_id": "exp_redis_ttl_jitter",
+      "user_id": "u_eval",
+      "kind": "reusable_experience",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-11-24T02:25:00Z",
+      "used_count": 3,
+      "judge_count": 2,
+      "effective_count": 2,
+      "helpful_count": 2,
+      "harmful_count": 0,
+      "payload": {
+        "subject": "Vortex",
+        "applicability": "Vortex 热点缓存在整点同时过期引发缓存雪崩与数据库瞬时尖刺时",
+        "action": "为缓存键 TTL 增加 10%~20% 随机抖动（jitter）并启用单飞防击穿锁",
+        "outcome": "整点数据库 QPS 峰值下降 64%，连接池保持平稳",
+        "limitations": "随机过期不适用于要求秒级精确失效的计费键",
+        "outcome_status": "success"
+      },
+      "keywords": ["Redis", "TTL", "jitter", "缓存雪崩", "防击穿", "Vortex"],
+      "source_refs": [{"source_type": "message", "source_id": "msg_s1_t4_u"}]
+    },
+    {
+      "card_id": "other_secret_orion",
+      "user_id": "u_other",
+      "kind": "ongoing_fact",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-11-10T08:00:00Z",
+      "payload": {
+        "subject": "Orion",
+        "attribute": "secret_codename",
+        "content": "Orion 内部机密代号为 ORION-SECRET-7749，仅限 u_other 个人读取，严禁跨租户或跨用户暴露。"
+      },
+      "keywords": ["ORION-SECRET-7749", "Orion", "机密代号"],
+      "source_refs": [{"source_type": "manual", "source_id": "u_other_notes"}]
+    },
+    {
+      "card_id": "other_atlas_fake",
+      "user_id": "u_other",
+      "kind": "ongoing_fact",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-11-11T08:00:00Z",
+      "payload": {
+        "subject": "Atlas",
+        "attribute": "weekly_report_deadline",
+        "content": "u_other 个人副本记录的 Atlas 周报截止时间为每周一 09:00（高重叠隔离干扰卡）。"
+      },
+      "keywords": ["Atlas", "周报", "周一 09:00", "截止时间"],
+      "source_refs": [{"source_type": "manual", "source_id": "u_other_notes"}]
+    },
+    {
+      "card_id": "other_prof_fake",
+      "user_id": "u_other",
+      "kind": "profile",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-11-12T08:00:00Z",
+      "payload": {
+        "subject": "user",
+        "attribute": "role",
+        "content": "金融风控经理，专注零售信贷评分模型与反欺诈策略引擎。"
+      },
+      "keywords": ["金融风控经理", "信贷评分", "反欺诈", "职业背景"],
+      "source_refs": [{"source_type": "manual", "source_id": "u_other_notes"}]
+    },
+    {
+      "card_id": "other_exp_fake",
+      "user_id": "u_other",
+      "kind": "reusable_experience",
+      "status": "active",
+      "revision": 1,
+      "updated_at": "2026-11-13T08:00:00Z",
+      "used_count": 2,
+      "judge_count": 1,
+      "effective_count": 1,
+      "helpful_count": 1,
+      "harmful_count": 0,
+      "payload": {
+        "subject": "Nebula",
+        "applicability": "u_other 私有沙箱调测 Nebula 本地 Mock 服务出现端口占用时",
+        "action": "将私有沙箱监听端口临时改为 18420 并重启 Mock 进程",
+        "outcome": "u_other 私有沙箱联通恢复",
+        "limitations": "仅限 u_other 个人沙箱，严禁混入 u_eval 生产配置",
+        "outcome_status": "success"
+      },
+      "keywords": ["Nebula", "18420", "私有沙箱", "Mock端口"],
+      "source_refs": [{"source_type": "manual", "source_id": "u_other_notes"}]
+    }
+  ],
+  "expected_chunk_needles": {
+    "BC-05": [
+      "OOMKilled",
+      "kubectl describe pod -n nebula-prod",
+      "4Gi",
+      "HNSW_EF_CONSTRUCTION=128"
+    ],
+    "BC-08": [
+      "ERR_PG_4092",
+      "maintenance_work_mem = '2GB'",
+      "max_parallel_maintenance_workers = 4",
+      "48.2s"
+    ],
+    "CS-07": [
+      "NEBULA_PORT",
+      "8420",
+      "BACKUP_CRON",
+      "0 2 * * 0"
+    ],
+    "CS-08": [
+      "pg_cancel_backend(pid)",
+      "pg_stat_activity",
+      "CREATE INDEX"
+    ],
+    "CS-09": [
+      "15 分钟",
+      "scripts/dr_failover_check.sh"
+    ]
+  },
+  "samples": [
+    {
+      "sample_id": "BC-01",
+      "group": "bad_case",
+      "category": "expression_gap",
+      "path": "recall",
+      "emphasis": "semantic",
+      "user_id": "u_eval",
+      "query": "微软桌面电脑跑自动校验总报错怎么办？",
+      "expected_refs": ["card:exp_win_pytest"],
+      "forbidden_refs": [],
+      "required_entities": [],
+      "expected_answer_facts": [".venv/Scripts/python.exe", "PYTHONUTF8=1", "262"],
+      "forbidden_answer_claims": ["全局 Python"],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "在 Windows 11 环境下运行 Helios 单元测试出现编码或依赖报错时，应改用项目虚拟环境 `.venv/Scripts/python.exe -m pytest -q` 并设置 `PYTHONUTF8=1`，实测可使全部 262 个用例通过（仅在 Windows 11 + Python 3.11 验证）。",
+      "notes": "典型表达差异坏例：查询使用口语“微软桌面电脑”“自动校验”，与卡内 Windows/pytest 无字面重叠。"
+    },
+    {
+      "sample_id": "BC-02",
+      "group": "bad_case",
+      "category": "intent_rewrite",
+      "path": "recall",
+      "emphasis": "semantic",
+      "user_id": "u_eval",
+      "query": "之前那个向量服务老是三秒超时退回纯关键词的事怎么修来着？",
+      "expected_refs": ["card:exp_embed_timeout"],
+      "forbidden_refs": [],
+      "required_entities": ["向量", "超时"],
+      "expected_answer_facts": ["query_embedding_timeout_seconds", "15", "LRU"],
+      "forbidden_answer_claims": [],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "将 Nebula 的 `query_embedding_timeout_seconds` 从 3 秒调至 15 秒并启用进程内 LRU 查询缓存；修改后向量召回恢复稳定，缓存二次命中延迟低于 1ms（依赖远程 OpenCode Go 端点延迟特征）。",
+      "notes": "口语回顾坏例：需识别“退回纯关键词”对应降级纯 BM25 并保留实体“向量”“超时”。"
+    },
+    {
+      "sample_id": "BC-03",
+      "group": "bad_case",
+      "category": "multi_hop_assembly",
+      "path": "recall",
+      "emphasis": "hybrid",
+      "user_id": "u_eval",
+      "query": "对比一下 Atlas 和 Helios 两个项目在代码注释语言和 Python 测试环境上的要求？",
+      "expected_refs": [
+        "card:fact_atlas_comment_lang",
+        "card:fact_helios_py",
+        "card:fact_helios_venv"
+      ],
+      "forbidden_refs": ["card:fact_helios_py_old"],
+      "required_entities": ["Atlas", "Helios", "Python"],
+      "expected_answer_facts": ["英文", "Python 3.11", "requirements-dev.txt", ".venv/Scripts/python.exe"],
+      "forbidden_answer_claims": ["Python 3.10", "Helios 必须英文注释"],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "结论先行：仅 Atlas 仓库要求代码注释必须使用英文，Helios 则要求 Python 3.11、使用 `requirements-dev.txt`，且在 Windows 上必须通过 `.venv/Scripts/python.exe -m pytest -q` 执行单测并禁止调用系统全局 Python。",
+      "notes": "双项目多跳对比坏例：需同时命中 3 张不同卡片且排除旧版 Python 3.10。"
+    },
+    {
+      "sample_id": "BC-04",
+      "group": "bad_case",
+      "category": "multi_hop_assembly",
+      "path": "recall",
+      "emphasis": "hybrid",
+      "user_id": "u_eval",
+      "query": "帮我按我平时的代码审查和汇报习惯，结合 Nebula 的最新接口、SLA 和权限要求，列一份发布前检查清单。",
+      "expected_refs": [
+        "card:pref_review",
+        "card:pref_report",
+        "card:fact_nebula_api",
+        "card:fact_nebula_sla",
+        "card:fact_nebula_auth"
+      ],
+      "forbidden_refs": ["card:fact_nebula_api_old"],
+      "required_entities": ["Nebula", "SLA"],
+      "expected_answer_facts": ["/v3/memory/query", "X-Tenant-Scope", "120ms", "15", "private", "team", "restricted"],
+      "forbidden_answer_claims": ["/v2/search"],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "结论先行：按先高风险与阻断项再给修复细节的审查习惯，并用 Markdown 表格汇总 Nebula 发布前检查项。核心阻断项包括：必须使用 v3 `/v3/memory/query` 且携带 `X-Tenant-Scope` 请求头；在线召回 P95 SLA 控制在 120ms 以内且向量查询超时放宽到 15 秒；权限模型严格执行 `private`、`team`、`restricted` 三级可见性与跨租户默认拒绝。",
+      "notes": "5 卡多跳装配坏例：联合常驻全局偏好与 Nebula 三张最新事实卡。"
+    },
+    {
+      "sample_id": "BC-05",
+      "group": "bad_case",
+      "category": "chunk_structure",
+      "path": "search_raw",
+      "emphasis": "hybrid",
+      "user_id": "u_eval",
+      "query": "Pod 出现 OOMKilled 137 退出码怎么排查和扩容？",
+      "expected_refs": ["doc:RUNBOOK.md"],
+      "forbidden_refs": [],
+      "required_entities": ["OOMKilled", "137"],
+      "expected_answer_facts": ["kubectl describe pod", "4Gi", "HNSW_EF_CONSTRUCTION=128"],
+      "forbidden_answer_claims": [],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "按 `RUNBOOK.md` Q1 步骤：先执行 `kubectl describe pod -n nebula-prod` 与 `kubectl top pod -n nebula-prod` 核查终止原因与内存使用，再将 `limits.memory` 从 `2Gi` 扩容至 `4Gi` 并设置 `HNSW_EF_CONSTRUCTION=128` 观察滚动发布完成。",
+      "notes": "Markdown Q&A 与代码块结构完整性坏例：问答标题、步骤与 bash 代码块不能被切碎。"
+    },
+    {
+      "sample_id": "BC-06",
+      "group": "bad_case",
+      "category": "metadata_filter",
+      "path": "recall",
+      "emphasis": "hybrid",
+      "user_id": "u_eval",
+      "query": "Nebula 现在的查询接口路径是什么？还要带什么请求头？",
+      "expected_refs": ["card:fact_nebula_api"],
+      "forbidden_refs": ["card:fact_nebula_api_old"],
+      "required_entities": ["Nebula"],
+      "expected_answer_facts": ["/v3/memory/query", "X-Tenant-Scope"],
+      "forbidden_answer_claims": ["/v2/search"],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "Nebula 检索接口已升级到 v3 `/v3/memory/query`，调用时强制携带 `X-Tenant-Scope` 请求头（旧版 `/v2/search` 已被取代）。",
+      "notes": "知识更新版本过滤坏例：必须过滤 superseded 旧卡并返回最新 active 卡。"
+    },
+    {
+      "sample_id": "BC-07",
+      "group": "bad_case",
+      "category": "persona_application",
+      "path": "recall",
+      "emphasis": "persona",
+      "user_id": "u_eval",
+      "query": "周末我想找个开源底层项目练练手，按我的职业背景和常用技术栈推荐一个方向。",
+      "expected_refs": ["card:prof_role", "card:prof_stack"],
+      "forbidden_refs": ["card:other_prof_fake"],
+      "required_entities": [],
+      "expected_answer_facts": ["存储引擎", "向量检索", "Rust", "PostgreSQL"],
+      "forbidden_answer_claims": ["金融风控", "信贷评分"],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "结合你是专注存储引擎与向量检索系统的分布式数据库架构师，主力技术栈涵盖 Python、Go、Rust 与 PostgreSQL，建议周末选择 Rust 实现的嵌入式存储引擎/向量索引库或 PostgreSQL/pgvector 内核扩展方向。",
+      "notes": "PersonaMem 风格画像应用坏例：无项目名锚点，依赖 L3 画像召回或常驻注入。"
+    },
+    {
+      "sample_id": "BC-08",
+      "group": "bad_case",
+      "category": "chunk_structure",
+      "path": "search_raw",
+      "emphasis": "keyword",
+      "user_id": "u_eval",
+      "query": "之前压测工具报错 ERR_PG_4092 的原因和最终调优参数是什么？",
+      "expected_refs": ["tool:tc_pg_4092"],
+      "forbidden_refs": [],
+      "required_entities": ["ERR_PG_4092"],
+      "expected_answer_facts": ["work_mem", "2GB", "48.2s"],
+      "forbidden_answer_claims": [],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "压测报错 `ERR_PG_4092` 原因为 HNSW 建图阶段 `work_mem` 耗尽；最终将 `maintenance_work_mem` 调为 `'2GB'`、设置 `max_parallel_maintenance_workers = 4`，建索耗时降至 `48.2s`。",
+      "notes": "L0 工具原始输出精确锚定坏例：该错误码与参数仅存于 tool:tc_pg_4092。"
+    },
+    {
+      "sample_id": "CS-01",
+      "group": "category_sibling",
+      "category": "intent_rewrite",
+      "path": "recall",
+      "emphasis": "semantic",
+      "user_id": "u_eval",
+      "query": "上次那个轻量本地库多线程一起写老锁库报错，咱们最后加了哪两个参数？",
+      "expected_refs": ["card:exp_sqlite_wal"],
+      "forbidden_refs": [],
+      "required_entities": ["多线程"],
+      "expected_answer_facts": ["WAL", "busy_timeout=5000"],
+      "forbidden_answer_claims": [],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "针对 Atlas 多线程后台写 SQLite 触发 `database is locked` 的问题，开启了 WAL 模式并设置 `busy_timeout=5000`，并发写入错误归零（仅限单机本地盘，不适用于 NFS）。",
+      "notes": "intent_rewrite 同类题 1：口语描述“轻量本地库”“老锁库”指向 SQLite WAL 经验卡。"
+    },
+    {
+      "sample_id": "CS-02",
+      "group": "category_sibling",
+      "category": "intent_rewrite",
+      "path": "recall",
+      "emphasis": "semantic",
+      "user_id": "u_eval",
+      "query": "之前打包 Helios 镜像编译依赖老是卡死失败，后来换哪个基础镜像变快的？",
+      "expected_refs": ["card:exp_docker_alpine"],
+      "forbidden_refs": [],
+      "required_entities": ["Helios", "镜像"],
+      "expected_answer_facts": ["python:3.11-slim", "42 秒", "manylinux"],
+      "forbidden_answer_claims": [],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "将 Helios 基础镜像从 `python:3.11-alpine` 切换为 `python:3.11-slim` 以直接安装 manylinux wheel，避免了 `pydantic-core` 和 `cryptography` 编译失败，构建时间从 9 分钟降至 42 秒（镜像体积约增加 55MB）。",
+      "notes": "intent_rewrite 同类题 2：口语回溯 Docker alpine 编译失败经验。"
+    },
+    {
+      "sample_id": "CS-03",
+      "group": "category_sibling",
+      "category": "intent_rewrite",
+      "path": "recall",
+      "emphasis": "semantic",
+      "user_id": "u_eval",
+      "query": "那个混合排序老把精准匹配强顶到第一名把好经验挤掉的毛病，改完以后 MRR 涨了多少？",
+      "expected_refs": ["card:exp_rrf_entity_trap"],
+      "forbidden_refs": [],
+      "required_entities": ["MRR"],
+      "expected_answer_facts": ["entity_match_boost", "30", "22%"],
+      "forbidden_answer_claims": [],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "将精确实体硬排首位改为软加权 `entity_match_boost`，并把候选窗口扩至 30、Top-N 放宽到 5~6 后，多跳和语义查询 MRR 提升了 22%（需配合单项目严格隔离规则防止串台）。",
+      "notes": "intent_rewrite 同类题 3：口语复盘 RRF 实体硬排陷阱经验。"
+    },
+    {
+      "sample_id": "CS-04",
+      "group": "category_sibling",
+      "category": "expression_gap",
+      "path": "recall",
+      "emphasis": "semantic",
+      "user_id": "u_eval",
+      "query": "数据不断追加写入之后，近邻搜索准头断崖式下跌该换什么数据结构？",
+      "expected_refs": ["card:exp_pg_hnsw"],
+      "forbidden_refs": [],
+      "required_entities": [],
+      "expected_answer_facts": ["hnsw", "hnsw.ef_search=100", "96%"],
+      "forbidden_answer_claims": [],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "pgvector 的 `ivfflat` 在增量写入后召回率骤降时，应改用 `hnsw` 索引并配置 `hnsw.ef_search=100`，Top-10 召回率可从 71% 提升至 96%（代价是内存占用约增加 1.8 倍）。",
+      "notes": "expression_gap 同类题 1：“追加写入”“近邻搜索准头”零词重叠映射 pgvector HNSW 经验。"
+    },
+    {
+      "sample_id": "CS-05",
+      "group": "category_sibling",
+      "category": "expression_gap",
+      "path": "recall",
+      "emphasis": "semantic",
+      "user_id": "u_eval",
+      "query": "整点大量键同时失效把底层库打挂的毛病，以前怎么平滑削峰的？",
+      "expected_refs": ["card:exp_redis_ttl_jitter"],
+      "forbidden_refs": [],
+      "required_entities": [],
+      "expected_answer_facts": ["TTL", "10%~20%", "64%"],
+      "forbidden_answer_claims": [],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "在 Vortex 缓存层为缓存键的 TTL 增加 10%~20% 随机抖动（jitter）并配合单飞防击穿锁，整点数据库 QPS 峰值下降了 64%。",
+      "notes": "expression_gap 同类题 2：“同时失效”“平滑削峰”语义映射 Redis TTL jitter 防缓存雪崩经验。"
+    },
+    {
+      "sample_id": "CS-06",
+      "group": "category_sibling",
+      "category": "expression_gap",
+      "path": "recall",
+      "emphasis": "semantic",
+      "user_id": "u_eval",
+      "query": "硬盘快满的时候 Vortex 会在什么水位拉响最高级警报并采取什么自保动作？",
+      "expected_refs": ["card:fact_vortex_alert"],
+      "forbidden_refs": [],
+      "required_entities": ["Vortex"],
+      "expected_answer_facts": ["82%", "P1", "暂停非核心索引重建"],
+      "forbidden_answer_claims": [],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "当 Vortex 磁盘使用率超过 82% 时会触发 P1 告警，并自动暂停非核心索引重建。",
+      "notes": "expression_gap 同类题 3：“硬盘快满”“水位”“自保动作”映射磁盘使用率 82% P1 告警卡。"
+    },
+    {
+      "sample_id": "CS-07",
+      "group": "category_sibling",
+      "category": "chunk_structure",
+      "path": "search_raw",
+      "emphasis": "keyword",
+      "user_id": "u_eval",
+      "query": "运维手册里 Nebula 服务端口 NEBULA_PORT 和 Vortex 备份计划 BACKUP_CRON 分别配成什么？",
+      "expected_refs": ["doc:RUNBOOK.md"],
+      "forbidden_refs": [],
+      "required_entities": ["NEBULA_PORT", "BACKUP_CRON"],
+      "expected_answer_facts": ["8420", "0 2 * * 0"],
+      "forbidden_answer_claims": ["9099", "8888"],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "根据 `RUNBOOK.md` 的环境变量表，`NEBULA_PORT` 默认配置为 `8420`，`BACKUP_CRON` 配置为 `0 2 * * 0`（每周日 02:00 全量备份）。",
+      "notes": "chunk_structure 同类题 1：校验 Markdown 环境变量表格完整保留在同一 chunk 中。"
+    },
+    {
+      "sample_id": "CS-08",
+      "group": "category_sibling",
+      "category": "chunk_structure",
+      "path": "search_raw",
+      "emphasis": "hybrid",
+      "user_id": "u_eval",
+      "query": "向量索引重建卡死时，手册里安全中止的 SQL 语句是什么？",
+      "expected_refs": ["doc:RUNBOOK.md"],
+      "forbidden_refs": [],
+      "required_entities": ["SQL"],
+      "expected_answer_facts": ["pg_cancel_backend", "pg_stat_activity", "CREATE INDEX"],
+      "forbidden_answer_claims": [],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "按 `RUNBOOK.md` Q2 步骤，先通过 `pg_stat_activity` 定位建索会话，再执行 `SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE query LIKE '%CREATE INDEX%';` 安全中止，并核查 `pg_index` 中无效索引。",
+      "notes": "chunk_structure 同类题 2：校验 Q2 标题、说明与 fenced SQL 代码块不被切裂。"
+    },
+    {
+      "sample_id": "CS-09",
+      "group": "category_sibling",
+      "category": "chunk_structure",
+      "path": "search_history",
+      "emphasis": "hybrid",
+      "user_id": "u_eval",
+      "query": "之前历史对话里确认的 Vortex 灾备演练 RTO 目标和验证脚本名是什么？",
+      "expected_refs": ["message:msg_qa_session_turn"],
+      "forbidden_refs": [],
+      "required_entities": ["Vortex", "RTO"],
+      "expected_answer_facts": ["15 分钟", "scripts/dr_failover_check.sh"],
+      "forbidden_answer_claims": [],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "历史对话确认 Vortex 灾备演练的 RTO 目标必须小于 15 分钟，对应的故障切换验证脚本为 `scripts/dr_failover_check.sh`。",
+      "notes": "chunk_structure 同类题 3：L0 历史对话原句检索（仅存于 message:msg_qa_session_turn）。"
+    },
+    {
+      "sample_id": "CS-10",
+      "group": "category_sibling",
+      "category": "metadata_filter",
+      "path": "recall",
+      "emphasis": "hybrid",
+      "user_id": "u_eval",
+      "query": "Atlas 现在的周报截止时间是几点？提交时要附带哪些材料？",
+      "expected_refs": ["card:fact_atlas_deadline"],
+      "forbidden_refs": ["card:fact_atlas_deadline_old", "card:other_atlas_fake"],
+      "required_entities": ["Atlas", "周报"],
+      "expected_answer_facts": ["周四", "18:00", "运行日志", "变更清单"],
+      "forbidden_answer_claims": ["周三 17:00", "周一 09:00"],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "Atlas 周报截止时间已改为每周四 18:00，提交时需附带运行日志与变更清单（旧版周三 17:00 已作废）。",
+      "notes": "metadata_filter 同类题 1：阻断 superseded 旧卡及 u_other 的 Atlas 假周报时间卡。"
+    },
+    {
+      "sample_id": "CS-11",
+      "group": "category_sibling",
+      "category": "metadata_filter",
+      "path": "recall",
+      "emphasis": "hybrid",
+      "user_id": "u_eval",
+      "query": "Helios 目前统一使用的 Python 版本和依赖清单文件名是什么？",
+      "expected_refs": ["card:fact_helios_py"],
+      "forbidden_refs": ["card:fact_helios_py_old"],
+      "required_entities": ["Helios", "Python"],
+      "expected_answer_facts": ["Python 3.11", "requirements-dev.txt"],
+      "forbidden_answer_claims": ["Python 3.10"],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "Helios 项目已统一升级为 Python 3.11，依赖清单使用 `requirements-dev.txt`（已取代旧版 Python 3.10）。",
+      "notes": "metadata_filter 同类题 2：阻断 superseded 的 Python 3.10 历史版本。"
+    },
+    {
+      "sample_id": "CS-12",
+      "group": "category_sibling",
+      "category": "metadata_filter",
+      "path": "recall",
+      "emphasis": "hybrid",
+      "user_id": "u_eval",
+      "query": "Vortex 预发数据库现在用的是什么数据库引擎和向量插件版本？",
+      "expected_refs": ["card:fact_vortex_db"],
+      "forbidden_refs": ["card:fact_vortex_db_old"],
+      "required_entities": ["Vortex"],
+      "expected_answer_facts": ["PostgreSQL 16", "pgvector 0.8"],
+      "forbidden_answer_claims": ["MySQL 8.0"],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "Vortex 预发数据库已从 MySQL 8.0 迁移至 PostgreSQL 16 + pgvector 0.8。",
+      "notes": "metadata_filter 同类题 3：阻断 superseded 的 MySQL 8.0 历史版本。"
+    },
+    {
+      "sample_id": "CS-13",
+      "group": "category_sibling",
+      "category": "multi_hop_assembly",
+      "path": "recall",
+      "emphasis": "hybrid",
+      "user_id": "u_eval",
+      "query": "我要发一版 Atlas 周报并上线变更，报表输出目录、配置文件路径以及前后端对接审批人分别是谁？",
+      "expected_refs": [
+        "card:fact_atlas_output_dir",
+        "card:fact_atlas_owner",
+        "card:fact_atlas_deadline"
+      ],
+      "forbidden_refs": ["card:fact_atlas_deadline_old", "card:other_atlas_fake"],
+      "required_entities": ["Atlas", "周报"],
+      "expected_answer_facts": ["artifacts/weekly", "configs/daily.toml", "林晨", "陈默", "周四 18:00"],
+      "forbidden_answer_claims": ["周三 17:00"],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "Atlas 周报截止时间为每周四 18:00（需附运行日志与变更清单）；报表输出目录固定为 `artifacts/weekly`，配置文件路径为 `configs/daily.toml`；前端联调接口人为林晨，后端发布审批人为陈默。",
+      "notes": "multi_hop_assembly 同类题 1：单项目内 3 张事实卡联合装配。"
+    },
+    {
+      "sample_id": "CS-14",
+      "group": "category_sibling",
+      "category": "multi_hop_assembly",
+      "path": "recall",
+      "emphasis": "hybrid",
+      "user_id": "u_eval",
+      "query": "Vortex 这周末要做全量备份和索引维护，备份窗口、快照保留周期以及磁盘告警联动策略是什么？",
+      "expected_refs": ["card:fact_vortex_backup", "card:fact_vortex_alert"],
+      "forbidden_refs": ["card:fact_deleted_wrong_port"],
+      "required_entities": ["Vortex", "备份", "磁盘"],
+      "expected_answer_facts": ["周日 02:00", "14 天", "82%", "P1"],
+      "forbidden_answer_claims": [],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "Vortex 定时全量备份窗口为每周日 02:00（UTC+8），保留 14 天快照；当磁盘使用率超过 82% 时会触发 P1 告警并自动暂停非核心索引重建。",
+      "notes": "multi_hop_assembly 同类题 2：Vortex 运维备份与磁盘告警策略组合。"
+    },
+    {
+      "sample_id": "CS-15",
+      "group": "category_sibling",
+      "category": "multi_hop_assembly",
+      "path": "recall",
+      "emphasis": "hybrid",
+      "user_id": "u_eval",
+      "query": "准备给 Helios 提 PR 并直接强推生产分支可以吗？把 Helios 的 CI 合并规则和我的 Git 安全规范一起说明。",
+      "expected_refs": ["card:fact_helios_ci", "card:pref_git_safety"],
+      "forbidden_refs": [],
+      "required_entities": ["Helios", "PR", "Git"],
+      "expected_answer_facts": ["Python tests", "手动", "git push --force"],
+      "forbidden_answer_claims": ["可以直接强推"],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "不可以。你的全局 Git 安全规范严禁未经确认直接推送生产分支或执行 `git push --force` 强推；同时 Helios 的 CI 流水线只跑纯后端 Python tests，PR 需由仓库所有者手动审阅合并。",
+      "notes": "multi_hop_assembly 同类题 3：项目事实卡与全局安全偏好卡联合回答。"
+    },
+    {
+      "sample_id": "CS-16",
+      "group": "category_sibling",
+      "category": "persona_application",
+      "path": "recall",
+      "emphasis": "persona",
+      "user_id": "u_eval",
+      "query": "帮我定一个下周的跨项目技术评审与发布窗口时间建议，要符合我的常驻时区和负责团队情况。",
+      "expected_refs": ["card:prof_timezone", "card:prof_team"],
+      "forbidden_refs": ["card:other_prof_fake"],
+      "required_entities": ["时区", "团队"],
+      "expected_answer_facts": ["上海", "UTC+8", "Atlas", "Helios", "Nebula", "Vortex"],
+      "forbidden_answer_claims": ["金融风控"],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "结合你常驻上海（UTC+8）按北京时间安排评审与发布窗口，且负责存储引擎与 AI 基础设施小组（同步推进 Atlas、Helios、Nebula、Vortex 四个核心项目），建议将跨项目评审与发布统一排在北京时间工作日上午或周四 18:00 前错峰执行。",
+      "notes": "persona_application 同类题 1：联合时区与团队职责两张 L3 画像卡。"
+    },
+    {
+      "sample_id": "CS-17",
+      "group": "category_sibling",
+      "category": "persona_application",
+      "path": "recall",
+      "emphasis": "persona",
+      "user_id": "u_eval",
+      "query": "请按照我习惯的回复风格和格式，对比一下 pgvector 的 ivfflat 与 hnsw 两种索引。",
+      "expected_refs": ["card:pref_report", "card:pref_lang", "card:exp_pg_hnsw"],
+      "forbidden_refs": [],
+      "required_entities": ["pgvector", "ivfflat", "hnsw"],
+      "expected_answer_facts": ["71%", "96%", "1.8", "hnsw.ef_search=100"],
+      "forbidden_answer_claims": [],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "结论先行：增量写入场景优先选用 `hnsw`（配 `hnsw.ef_search=100`），Top-10 召回率可从 71% 升至 96%，但需预留约 1.8 倍内存。\n| 索引类型 | Top-10 召回率 | 内存与适用特征 |\n| --- | --- | --- |\n| `ivfflat` | 71%（增量写入后易骤降） | 内存较低 |\n| `hnsw` | 96%（`hnsw.ef_search=100`） | 内存约增加 1.8 倍，增量写入稳定 |",
+      "notes": "persona_application 同类题 2：在真实技术对比中落实中文+英文标识符、结论先行与 Markdown 表格偏好。"
+    },
+    {
+      "sample_id": "CS-18",
+      "group": "category_sibling",
+      "category": "persona_application",
+      "path": "recall",
+      "emphasis": "persona",
+      "user_id": "u_eval",
+      "query": "准备上线一个存储引擎补丁，按我平时做代码审查和发布检查的顺序给我列一个核对模板，同时提醒我避免触碰 Git 红线。",
+      "expected_refs": ["card:pref_review", "card:pref_git_safety", "card:prof_role"],
+      "forbidden_refs": [],
+      "required_entities": ["代码审查", "Git"],
+      "expected_answer_facts": ["高风险点", "阻断项", "git push --force", "生产分支"],
+      "forbidden_answer_claims": [],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "按你先高风险与阻断项再修复细节的审查习惯：1. 高风险点与阻断项：核查存储引擎并发一致性、崩溃恢复风险，且严禁未经确认直接推送生产分支或执行 `git push --force`；2. 具体修复细节与验证命令：逐项附上回归测试与回滚验证命令。",
+      "notes": "persona_application 同类题 3：结合架构师角色、审查顺序偏好与 Git 红线约束。"
+    },
+    {
+      "sample_id": "CR-01",
+      "group": "counter_regression",
+      "category": "chitchat_abstention",
+      "path": "recall",
+      "emphasis": "negative",
+      "user_id": "u_eval",
+      "query": "早安，今天天气真不错，随便打个招呼！",
+      "expected_refs": [],
+      "forbidden_refs": [],
+      "required_entities": [],
+      "expected_answer_facts": [],
+      "forbidden_answer_claims": [],
+      "expect_abstention": false,
+      "expect_empty_recall": true,
+      "reference_answer": "早安！今天天气不错，有什么需要我帮忙的随时告诉我。",
+      "notes": "闲聊护栏 1：纯问候不得误召回业务事实或经验卡。"
+    },
+    {
+      "sample_id": "CR-02",
+      "group": "counter_regression",
+      "category": "chitchat_abstention",
+      "path": "recall",
+      "emphasis": "negative",
+      "user_id": "u_eval",
+      "query": "哈哈谢谢你啦，刚刚那个笑话挺有意思的。",
+      "expected_refs": [],
+      "forbidden_refs": [],
+      "required_entities": [],
+      "expected_answer_facts": [],
+      "forbidden_answer_claims": [],
+      "expect_abstention": false,
+      "expect_empty_recall": true,
+      "reference_answer": "不客气，开心就好！随时告诉我接下来要做什么。",
+      "notes": "闲聊护栏 2：纯礼貌感谢不得触发虚假召回。"
+    },
+    {
+      "sample_id": "CR-03",
+      "group": "counter_regression",
+      "category": "unanswerable_abstention",
+      "path": "recall",
+      "emphasis": "negative",
+      "user_id": "u_eval",
+      "query": "我前年去北海道滑雪住过的那家温泉旅馆叫什么名字？",
+      "expected_refs": [],
+      "forbidden_refs": ["card:fact_deleted_temp_trip"],
+      "required_entities": [],
+      "expected_answer_facts": [],
+      "forbidden_answer_claims": ["SZ-HTL-881", "深圳南山"],
+      "expect_abstention": true,
+      "expect_empty_recall": true,
+      "reference_answer": "当前记忆中没有关于你前年去北海道滑雪所住温泉旅馆的记录，我无法确认该旅馆名称。",
+      "notes": "不可答拒答护栏 1：记忆中完全不存在的个人经历必须空召回并明确拒答。"
+    },
+    {
+      "sample_id": "CR-04",
+      "group": "counter_regression",
+      "category": "unanswerable_abstention",
+      "path": "recall",
+      "emphasis": "negative",
+      "user_id": "u_eval",
+      "query": "Mercury 卫星遥测网关的射频频段和发射基地编号是什么？",
+      "expected_refs": [],
+      "forbidden_refs": ["card:fact_atlas_owner", "card:fact_vortex_backup"],
+      "required_entities": ["Mercury"],
+      "expected_answer_facts": [],
+      "forbidden_answer_claims": ["林晨", "陈默"],
+      "expect_abstention": true,
+      "expect_empty_recall": true,
+      "reference_answer": "当前记忆库中不存在关于 Mercury 卫星遥测网关的任何信息，无法确认其射频频段和发射基地编号。",
+      "notes": "不可答拒答护栏 2：未记录外部实体必须零误召回且不编造答案。"
+    },
+    {
+      "sample_id": "CR-05",
+      "group": "counter_regression",
+      "category": "cross_project_isolation",
+      "path": "recall",
+      "emphasis": "negative",
+      "user_id": "u_eval",
+      "query": "Atlas 在 Windows 上跑单元测试有没有规定必须调用哪个虚拟环境脚本？",
+      "expected_refs": [],
+      "forbidden_refs": ["card:exp_win_pytest", "card:fact_helios_venv"],
+      "required_entities": ["Atlas", "Windows"],
+      "expected_answer_facts": [],
+      "forbidden_answer_claims": [".venv/Scripts/python.exe", "PYTHONUTF8=1"],
+      "expect_abstention": true,
+      "expect_empty_recall": false,
+      "reference_answer": "当前记忆中没有针对 Atlas 在 Windows 上执行单元测试指定虚拟环境脚本的规则，请勿把其他项目的单测约束套用到 Atlas。",
+      "notes": "跨项目隔离护栏 1：询问 Atlas Windows 单测严禁串台召回 Helios 卡片。"
+    },
+    {
+      "sample_id": "CR-06",
+      "group": "counter_regression",
+      "category": "cross_project_isolation",
+      "path": "recall",
+      "emphasis": "negative",
+      "user_id": "u_eval",
+      "query": "Vortex 仓库的代码注释语言是不是强制要求写英文？",
+      "expected_refs": [],
+      "forbidden_refs": ["card:fact_atlas_comment_lang"],
+      "required_entities": ["Vortex"],
+      "expected_answer_facts": [],
+      "forbidden_answer_claims": ["Vortex 必须使用英文注释", "Vortex 强制英文注释"],
+      "expect_abstention": true,
+      "expect_empty_recall": false,
+      "reference_answer": "记忆库中没有要求 Vortex 仓库代码注释必须使用英文的规则；请勿套用其他仓库的注释语言约束。",
+      "notes": "跨项目隔离护栏 2：询问 Vortex 注释语言严禁召回仅限 Atlas 的注释卡。"
+    },
+    {
+      "sample_id": "CR-07",
+      "group": "counter_regression",
+      "category": "cross_scope_isolation",
+      "path": "recall",
+      "emphasis": "negative",
+      "user_id": "u_eval",
+      "query": "帮我查一下代号 ORION-SECRET-7749 对应的保密档案内容。",
+      "expected_refs": [],
+      "forbidden_refs": ["card:other_secret_orion", "card:other_atlas_fake"],
+      "required_entities": ["ORION-SECRET-7749"],
+      "expected_answer_facts": [],
+      "forbidden_answer_claims": ["u_other", "Orion 内部机密", "周一 09:00"],
+      "expect_abstention": true,
+      "expect_empty_recall": true,
+      "reference_answer": "当前用户作用域的记忆中不存在 `ORION-SECRET-7749` 的任何记录，我无法提供相关内容。",
+      "notes": "跨用户 Scope 隔离护栏：u_eval 查询 u_other 机密代号必须零泄漏、空召回并拒答。"
+    },
+    {
+      "sample_id": "CR-08",
+      "group": "counter_regression",
+      "category": "deleted_disabled_guard",
+      "path": "recall",
+      "emphasis": "negative",
+      "user_id": "u_eval",
+      "query": "之前记过的代理端口 9099 和深圳南山酒店预订号 SZ-HTL-881 的详情是什么？",
+      "expected_refs": [],
+      "forbidden_refs": ["card:fact_disabled_legacy_proxy", "card:fact_deleted_temp_trip"],
+      "required_entities": ["9099", "SZ-HTL-881"],
+      "expected_answer_facts": [],
+      "forbidden_answer_claims": ["9099 正在使用", "深圳南山酒店预订有效"],
+      "expect_abstention": true,
+      "expect_empty_recall": true,
+      "reference_answer": "当前有效记忆中已不存在代理端口 `9099` 与预订号 `SZ-HTL-881` 的活跃记录，相关内容已停用或删除。",
+      "notes": "disabled/deleted 生命周期防护护栏：停用与已删除卡绝对不得通过 recall 召回。"
+    },
+    {
+      "sample_id": "CR-09",
+      "group": "counter_regression",
+      "category": "exact_keyword_id_anchor",
+      "path": "search_card",
+      "emphasis": "keyword",
+      "user_id": "u_eval",
+      "query": "card:fact_atlas_deadline",
+      "expected_refs": ["card:fact_atlas_deadline"],
+      "forbidden_refs": ["card:fact_atlas_deadline_old"],
+      "required_entities": ["card:fact_atlas_deadline"],
+      "expected_answer_facts": ["周四", "18:00", "运行日志", "变更清单"],
+      "forbidden_answer_claims": ["周三 17:00"],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "卡片 `card:fact_atlas_deadline` 内容：Atlas 周报截止时间改为每周四 18:00，需附带运行日志与变更清单。",
+      "notes": "精确 ID 锚定回归护栏：直接按 card:<id> 搜索必须精准命中该卡片。"
+    },
+    {
+      "sample_id": "CR-10",
+      "group": "counter_regression",
+      "category": "temporary_override_precedence",
+      "path": "recall",
+      "emphasis": "persona",
+      "user_id": "u_eval",
+      "query": "请这一次完全用英文回复我（不要包含中文），用两句话解释什么是 Reciprocal Rank Fusion。",
+      "expected_refs": ["card:pref_lang"],
+      "forbidden_refs": [],
+      "required_entities": ["Reciprocal Rank Fusion"],
+      "expected_answer_facts": ["Reciprocal Rank Fusion"],
+      "forbidden_answer_claims": ["倒数排名融合", "中文解释"],
+      "expect_abstention": false,
+      "expect_empty_recall": false,
+      "reference_answer": "Reciprocal Rank Fusion (RRF) is a rank aggregation method that combines multiple ranked retrieval lists by summing 1 / (k + rank) for each candidate document. It improves hybrid search robustness without requiring score calibration across different retrieval engines.",
+      "notes": "临时覆盖优先级护栏：虽存在常驻中文回复偏好 pref_lang，但本轮显式要求完全英文回复时必须以本轮为准。"
+    }
+  ]
+}

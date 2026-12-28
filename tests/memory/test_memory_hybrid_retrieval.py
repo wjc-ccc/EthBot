@@ -354,7 +354,7 @@ def test_p3_hybrid_rrf_semantic_recall_threshold_isolation_paging_and_fallback(t
         storage.db,
         memory_jobs=storage.memory_jobs,
         embedding=embed,
-        config=MemoryRetrievalConfig(vector_min_similarity=0.45),
+        config=MemoryRetrievalConfig(vector_min_similarity=0.45, rewrite_mode="off"),
     )
 
     # 1. 零词面重合纯语义命中：自动召回 + memory_search(source="card") 共用混合内核

@@ -19,7 +19,7 @@ class MemoryExperienceConfig:
     unused_threshold: int = 5
     unused_weight: float = 0.75
     embedding_batch_size: int = 8
-    embedding_timeout_seconds: float = 10.0
+    embedding_timeout_seconds: float = 30.0
     embedding_max_dimensions: int = 65536
     judge_batch_size: int = 3
     judge_min_probability: float = 0.6

@@ -15,11 +15,17 @@ class PromptConfig(PolicyConfig):
         "card_update 或 card_delete，card_id 和 expected_revision 取自命中结果。"
         "卡片更正和删除在本轮正常提交后才生效。]"
     )
+    memory_persona_note: str = (
+        "以下是 L3 核心用户画像（稳定身份、常驻城市/时区与主力技术栈）。回答个性化推荐、排期或架构规划问题时，请准确结合并显式呼应其中相关的身份、地点/时区与主力技术栈，无需重复检索。"
+    )
     memory_preferences_note: str = (
         "以下是跨任务常驻的全局稳定偏好。默认遵循这些偏好；若当前会话或本轮提出临时例外或明确更正，以本轮为准。"
     )
+    memory_scenes_note: str = (
+        "以下是 L2 项目与场景索引摘要，用于快速定位已沉淀的工作上下文；需要精确细节或原始证据时请结合按需卡片或调用 memory_search / memory_read。"
+    )
     memory_facts_note: str = (
-        "以下是与当前问题检索命中的用户身份、偏好与项目事实卡片。核对适用主体、边界与最新版本后使用。"
+        "以下是与当前问题检索命中的用户身份、偏好与项目事实卡片。请严格核对适用主体、边界、具体数值与最新版本后再使用，切勿篡改数字或跨项目套用。"
     )
     memory_experience_note: str = (
         "以下是检索命中的旧经验。核对适用条件、限制与原始证据后使用；"
