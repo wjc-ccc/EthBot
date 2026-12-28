@@ -37,7 +37,7 @@ class MemoryDigestConsolidator:
         *,
         min_cards: int = 3,
         max_digest_chars: int = 8500,
-        max_input_cards: int = 450,
+        max_input_cards: int = 550,
         prompt_config: PromptConfig | None = None,
         validation_config: MemoryValidationConfig | None = None,
     ) -> None:
@@ -102,8 +102,8 @@ class MemoryDigestConsolidator:
             selected_items = [*timeline[:head], *timeline[-tail:]]
 
         lines = [
-            "Below is the chronologically ordered memory timeline (earliest to latest, combining L1 structured cards and complementary L0 raw utterances). "
-            "Synthesize a compact, complete L2 Personal Memory Digest covering ALL 3 sections cleanly within budget."
+            "Below is the chronologically ordered full-interaction memory timeline (earliest to latest, combining L1 structured cards, complementary L0 user utterances, and concise L0 assistant suggestion highlights). "
+            "Synthesize a compact, complete L2 Personal Memory Digest covering ALL sections cleanly within budget."
         ]
         if overflowed and existing is not None and existing.content.strip():
             lines.append("\n## Previous L2 Digest (preserve valid prior details & merge with new entries)")

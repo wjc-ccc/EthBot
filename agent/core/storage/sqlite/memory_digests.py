@@ -143,11 +143,61 @@ def format_chronological_tag(order: int, ts_ms: int) -> str:
     return " ".join(parts)
 
 
+import re
+
+_PLEASANTRY_OPENING_RE = re.compile(
+    r"^(that sounds|it'?s (so )?(wonderful|great|awesome|fantastic|lovely|understandable|fascinating|amazing)|"
+    r"i'?m (so )?(glad|happy|sorry) to hear|what a (great|wonderful|fantastic)|"
+    r"congratulations|thank you for sharing|thanks for sharing|good for you)\b",
+    re.IGNORECASE,
+)
+_SUBSTANTIVE_ASST_CUE_RE = re.compile(
+    r"(\b(consider|try|recommend|suggest|explore|idea|option|approach|strategy|tip|advice|"
+    r"podcast|book|course|workshop|club|group|app|platform|theory|concept|framework|"
+    r"such as|for example|like|instead|another way|could also|might enjoy|check out)\b|"
+    r"建议|推荐|可以试试|不妨|比如|例如|方案|策略|课程|播客|书|方法|:\s)",
+    re.IGNORECASE,
+)
+
+
+def extract_assistant_highlights(assistant_text: str, *, max_chars: int = 190) -> str:
+    """Extract concise substantive ideas/suggestions/topics from an assistant reply, dropping generic filler."""
+    cleaned = " ".join((assistant_text or "").split())
+    if len(cleaned) < 25:
+        return ""
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?。！？])\s+", cleaned) if s.strip()]
+    if not sentences:
+        return ""
+    # Drop pure pleasantry lead-in sentence when substantive follow-up sentences exist
+    filtered = [
+        s for idx, s in enumerate(sentences)
+        if not (idx == 0 and len(sentences) > 1 and _PLEASANTRY_OPENING_RE.match(s) and not _SUBSTANTIVE_ASST_CUE_RE.search(s))
+    ]
+    if not filtered:
+        return ""
+    # Prefer sentences containing concrete suggestions, named options, or domain advice
+    prioritized = [s for s in filtered if _SUBSTANTIVE_ASST_CUE_RE.search(s)]
+    chosen_pool = prioritized if prioritized else filtered[:2]
+    selected: list[str] = []
+    used = 0
+    for sent in chosen_pool:
+        if used and used + len(sent) + 1 > max_chars:
+            break
+        selected.append(sent)
+        used += len(sent) + (1 if used else 0)
+        if used >= max_chars:
+            break
+    summary = " ".join(selected).strip()
+    if len(summary) > max_chars:
+        summary = summary[: max(0, max_chars - 1)].rstrip() + "…"
+    return summary
+
+
 def chronological_l0_l1_timeline(
     conn: sqlite3.Connection,
     scope_key: str,
 ) -> tuple[list[dict], int, str]:
-    """Build unified chronological timeline of L1 cards + complementary L0 episodes."""
+    """Build unified chronological timeline of L1 cards + assistant-aware complementary L0 episodes."""
     from agent.core.memory.experience_rendering import card_text
     from .memory_episodes import query_episodes
 
@@ -183,19 +233,23 @@ def chronological_l0_l1_timeline(
 
     ep_hasher = hashlib.sha256()
     ep_hasher.update(card_fp.encode("utf-8"))
+    ep_hasher.update(b"|asst_v1|")
     for ep_idx, ep in enumerate(episodes, 1):
         ep_hasher.update(ep.episode_id.encode("utf-8"))
-        # Extract user portion of display_text (before Assistant: if any) for compact L2 coverage
-        user_part = ep.display_text.split("\nAssistant:", 1)[0].strip()
-        user_clean = " ".join(user_part.split())
-        if len(user_clean) < 15:
-            continue
+        ep_hasher.update(str(len(ep.display_text)).encode("utf-8"))
+        user_raw, sep, asst_raw = ep.display_text.partition("\nAssistant:")
+        user_clean = " ".join(user_raw.strip().split())
+        asst_highlights = extract_assistant_highlights(asst_raw) if sep else ""
+        order, ts_ms = msg_map.get(ep.user_message_id, (10**8 + ep_idx, ep.occurred_at))
+        tag = format_chronological_tag(order, ts_ms) or f"#{ep_idx}"
+
         covered_len = l1_text_by_msg.get(ep.user_message_id, 0)
-        # Include L0 episode if not covered by L1 OR if raw user utterance has substantial detail omitted by L1
-        if covered_len == 0 or len(user_clean) > covered_len + 60:
-            order, ts_ms = msg_map.get(ep.user_message_id, (10**8 + ep_idx, ep.occurred_at))
-            tag = format_chronological_tag(order, ts_ms) or f"#{ep_idx}"
+        include_user = len(user_clean) >= 15 and (covered_len == 0 or len(user_clean) > covered_len + 60)
+
+        if include_user:
             snippet = user_clean if len(user_clean) <= 220 else (user_clean[:219].rstrip() + "…")
+            if asst_highlights:
+                snippet = f"{snippet} | Assistant discussed: {asst_highlights}"
             items.append(
                 (
                     order,
@@ -208,6 +262,23 @@ def chronological_l0_l1_timeline(
                         "subject": "utterance",
                         "superseded": False,
                         "text": snippet,
+                    },
+                )
+            )
+        elif asst_highlights and len(asst_highlights) >= 35 and _SUBSTANTIVE_ASST_CUE_RE.search(asst_highlights):
+            # Preserve concrete assistant suggestions/discussed options even when user utterance was covered by L1
+            items.append(
+                (
+                    order,
+                    ts_ms,
+                    2,
+                    {
+                        "tag": tag,
+                        "layer": "L0",
+                        "kind": "assistant_reply",
+                        "subject": "assistant",
+                        "superseded": False,
+                        "text": f"Assistant discussed/suggested: {asst_highlights}",
                     },
                 )
             )

@@ -165,7 +165,7 @@ class MemoryRetriever:
         candidate_limit: int | None = None,
         query_vector=_UNSET,
     ) -> tuple[list[tuple[UserMemoryItem, dict]], dict[str, float]]:
-        """共享 BM25 + Embedding 加权 RRF 混合排序；无合格向量或失败时平滑降级完整 BM25。"""
+        """共享 4-Field BM25 + Embedding 校准 RRF 混合排序；无合格向量或失败时平滑降级完整 BM25。"""
         if not cards or not query.strip():
             return [], {}
         requested = {c.payload.get("subject") for c in cards if _entity_match(c, query)}
@@ -180,6 +180,7 @@ class MemoryRetriever:
             card.card_id: (rank, float(score))
             for rank, (card, score) in enumerate(bm25_top, 1)
         }
+        max_bm25 = max((score for _, (_, score) in bm25_map.items()), default=0.0)
 
         vec_map: dict[str, tuple[int, float]] = {}
         raw_vector_scores: dict[str, float] = {}
@@ -215,6 +216,8 @@ class MemoryRetriever:
         merged_ids = set(bm25_map) | set(vec_map)
         use_rrf = bool(vec_map)
         rrf_k = self.config.rrf_k
+        thresh = self.config.vector_min_similarity
+        thresh_span = max(1e-6, 1.0 - thresh)
         ranked: list[tuple[UserMemoryItem, dict]] = []
         for card_id in merged_ids:
             card = by_id[card_id]
@@ -227,8 +230,13 @@ class MemoryRetriever:
             if use_rrf:
                 rrf_bm25 = (0.85 / (rrf_k + bm25_rank)) if bm25_rank is not None else 0.0
                 rrf_vec = (1.35 / (rrf_k + vec_rank)) if vec_rank is not None else 0.0
-                cos_bonus = 0.015 * max(0.0, vec_score) if vec_score is not None else 0.0
-                score = rrf_bm25 + rrf_vec + cos_bonus
+                norm_bm25 = (bm25_score / max_bm25) if (bm25_rank is not None and max_bm25 > 0.0) else 0.0
+                norm_vec = (
+                    max(0.0, (vec_score - thresh) / thresh_span)
+                    if (vec_score is not None and vec_score >= thresh)
+                    else 0.0
+                )
+                score = rrf_bm25 + rrf_vec + 0.015 * norm_bm25 + 0.025 * norm_vec
             else:
                 score = bm25_score
             if bm25_rank is not None and vec_rank is not None:
@@ -265,28 +273,144 @@ class MemoryRetriever:
 
     @staticmethod
     def _match_reason(mode: str, matched_entity: bool) -> str:
+        if mode == "graph_bridge":
+            return "实体桥接图扩展项目匹配" if matched_entity else "实体桥接图扩展匹配"
         if mode == "hybrid":
             return "混合检索项目匹配" if matched_entity else "BM25+语义向量混合匹配"
         if mode == "vector":
             return "语义向量项目匹配" if matched_entity else "语义向量匹配"
         return "BM25项目匹配" if matched_entity else "BM25关键词与正文匹配"
 
-    def _recall(self, scope, query, *, limit, exclude_card_ids=None, query_vector=_UNSET):
-        self._require_scope(scope)
-        if not is_personal_scope(scope) or not query.strip() or limit <= 0:
-            return (), []
-        config = self._experience_config
-        if exclude_card_ids is None:
-            excluded = {hit.card_id for hit in self.pinned_preferences(scope) if hit.card_id}
+    def _apply_l1_ppr_expansion(
+        self,
+        allowed: list[UserMemoryItem],
+        hybrid_ranked: list[tuple[UserMemoryItem, dict]],
+        raw_vector_scores: dict[str, float],
+        query: str,
+        *,
+        external_ppr_scores: dict[str, float] | None = None,
+    ) -> tuple[list[tuple[UserMemoryItem, dict]], int, int]:
+        """Apply HippoRAG 2 1-hop entity-bridge PPR boosts & promotions strictly inside Stage-2 allowed cards."""
+        if not self.config.graph_expansion_enabled or not hybrid_ranked:
+            return hybrid_ranked, 0, 0
+        if external_ppr_scores is None:
+            from agent.core.memory.memory_graph import EntityBridgeGraph
+
+            graph = EntityBridgeGraph.from_memories(cards=allowed, config=self.config)
+            max_seed = max((meta["score"] for _, meta in hybrid_ranked), default=0.0)
+            if max_seed <= 0.0:
+                return hybrid_ranked, 0, 0
+            seeds = {
+                f"card:{card.card_id}": meta["score"] / max_seed
+                for card, meta in hybrid_ranked[: self.config.graph_max_seeds]
+            }
+            ppr_scores = graph.expand_ppr(
+                seeds,
+                query=query,
+                config=self.config,
+                max_seeds=self.config.graph_max_seeds,
+            ).scores
         else:
-            excluded = {cid for cid in exclude_card_ids if cid}
-        cards = list(self._cards(scope))
-        eligible = [card for card in cards if card.status.value == "active" and card.card_id not in excluded]
-        query_terms = _terms(query, config=self.config)
-        # 在数据库读事务外执行混合排序（含可选在线查询向量请求）
-        hybrid_ranked, raw_vector_scores = self._rank_hybrid(
-            eligible, query, candidate_limit=self.config.rrf_candidate_limit, query_vector=query_vector
+            ppr_scores = external_ppr_scores
+
+        if not ppr_scores:
+            return hybrid_ranked, 0, 0
+
+        pre_order = [c.card_id for c, _ in hybrid_ranked]
+        max_l1_score = max((meta["score"] for _, meta in hybrid_ranked), default=0.0)
+        if max_l1_score <= 0.0:
+            return hybrid_ranked, 0, 0
+        boost_scale = self.config.graph_ppr_weight * max_l1_score
+
+        updated_map: dict[str, tuple[UserMemoryItem, dict]] = {}
+        for card, meta in hybrid_ranked:
+            ppr_val = float(ppr_scores.get(f"card:{card.card_id}", 0.0))
+            new_meta = dict(meta)
+            new_meta["ppr_score"] = round(ppr_val, 4)
+            if ppr_val > 0.0:
+                new_meta["score"] = float(meta["score"]) + boost_scale * ppr_val
+            updated_map[card.card_id] = (card, new_meta)
+
+        # Promote newly discovered 1-hop entity-bridged cards (strictly inside Stage-2 allowed!)
+        allowed_by_id = {c.card_id: c for c in allowed}
+        seed_cards = [c for c, _ in hybrid_ranked[: self.config.graph_max_seeds]]
+        seed_subjects = {
+            str(c.payload.get("subject") or "").strip().casefold()
+            for c in seed_cards
+            if str(c.payload.get("subject") or "").strip().casefold() not in {"", "user", "assistant"}
+        }
+        bridge_min_cos = max(0.18, self.config.vector_min_similarity * 0.55)
+        bridge_candidates: list[tuple[float, UserMemoryItem]] = []
+        for nid, ppr_val in ppr_scores.items():
+            if not nid.startswith("card:") or ppr_val < 0.28:
+                continue
+            cid = nid[5:]
+            if cid in updated_map or cid not in allowed_by_id:
+                continue
+            cand = allowed_by_id[cid]
+            # Semantic plausibility guard when embeddings are active: do not promote orthogonal topics
+            cand_cos = raw_vector_scores.get(cid)
+            if cand_cos is not None and cand_cos < bridge_min_cos:
+                continue
+            # Cross-subject guard: if candidate has a distinct specific subject not in seeds/query, require explicit mention
+            cand_subj = str(cand.payload.get("subject") or "").strip()
+            cand_subj_cf = cand_subj.casefold()
+            if (
+                seed_subjects
+                and cand_subj_cf not in {"", "user", "assistant"}
+                and cand_subj_cf not in seed_subjects
+                and not _entity_match(cand, query)
+            ):
+                blob = " ".join((card_text(cand), *cand.keywords))
+                if not any(_contains(blob, s) for s in seed_subjects):
+                    continue
+            bridge_candidates.append((float(ppr_val), cand))
+        bridge_candidates.sort(key=lambda pair: (-pair[0], pair[1].card_id))
+
+        added = 0
+        for ppr_val, card in bridge_candidates[: self.config.graph_max_added]:
+            matched_entity = _entity_match(card, query)
+            bridge_score = boost_scale * ppr_val * (1.12 if matched_entity else 1.0)
+            updated_map[card.card_id] = (
+                card,
+                dict(
+                    score=bridge_score,
+                    bm25_score=0.0,
+                    bm25_rank=None,
+                    vector_score=raw_vector_scores.get(card.card_id),
+                    vector_rank=None,
+                    retrieval_mode="graph_bridge",
+                    matched_entity=matched_entity,
+                    ppr_score=round(ppr_val, 4),
+                ),
+            )
+            added += 1
+
+        reranked = sorted(
+            updated_map.values(),
+            key=lambda pair: (
+                -pair[1]["score"],
+                -_timestamp(pair[0].updated_at),
+                pair[0].card_id,
+            ),
         )
+        post_order = [c.card_id for c, _ in reranked[: len(pre_order)]]
+        changes = sum(1 for a, b in zip(pre_order, post_order) if a != b) + added
+        return reranked, added, changes
+
+    def _finalize_l1_recall(
+        self,
+        scope: IdentityScope,
+        query: str,
+        *,
+        limit: int,
+        cards: list[UserMemoryItem],
+        excluded: set[str],
+        hybrid_ranked: list[tuple[UserMemoryItem, dict]],
+        raw_vector_scores: dict[str, float],
+    ) -> tuple[tuple[MemorySearchHit, ...], list[dict]]:
+        config = self._experience_config
+        query_terms = _terms(query, config=self.config)
         hybrid_by_id = {card.card_id: meta for card, meta in hybrid_ranked}
         rows = []
         explanations = []
@@ -334,6 +458,7 @@ class MemoryRetriever:
                     vector_score=meta["vector_score"] if meta is not None else raw_vector_scores.get(card.card_id),
                     vector_rank=meta["vector_rank"] if meta is not None else None,
                     retrieval_mode=meta["retrieval_mode"] if meta is not None else "none",
+                    ppr_score=meta.get("ppr_score", 0.0) if meta is not None else 0.0,
                     maturity=maturity,
                     maturity_multiplier=multiplier,
                     unused_count=unused,
@@ -377,6 +502,35 @@ class MemoryRetriever:
             row["selected"] = True
             hits.append(self._card_hit(card, score=row["score"], query=query, content=content, reason=reason))
         return tuple(hits), sorted(explanations, key=lambda r: (r["rank"] is None, r["rank"] or 0, r["card_id"]))
+
+    def _recall(self, scope, query, *, limit, exclude_card_ids=None, query_vector=_UNSET):
+        self._require_scope(scope)
+        if not is_personal_scope(scope) or not query.strip() or limit <= 0:
+            return (), []
+        if exclude_card_ids is None:
+            excluded = {hit.card_id for hit in self.pinned_preferences(scope) if hit.card_id}
+        else:
+            excluded = {cid for cid in exclude_card_ids if cid}
+        cards = list(self._cards(scope))
+        eligible = [card for card in cards if card.status.value == "active" and card.card_id not in excluded]
+        requested = {c.payload.get("subject") for c in eligible if _entity_match(c, query)}
+        allowed = [card for card in eligible if _card_subject_allowed(card, requested)]
+        # 在数据库读事务外执行混合排序（含可选在线查询向量请求）
+        hybrid_ranked, raw_vector_scores = self._rank_hybrid(
+            eligible, query, candidate_limit=self.config.rrf_candidate_limit, query_vector=query_vector
+        )
+        hybrid_ranked, _, _ = self._apply_l1_ppr_expansion(
+            allowed, hybrid_ranked, raw_vector_scores, query
+        )
+        return self._finalize_l1_recall(
+            scope,
+            query,
+            limit=limit,
+            cards=cards,
+            excluded=excluded,
+            hybrid_ranked=hybrid_ranked,
+            raw_vector_scores=raw_vector_scores,
+        )
 
     def read_digest(self, scope: IdentityScope) -> str | None:
         """Read cached L2 consolidated profile & preference-evolution digest for a personal scope."""
@@ -460,30 +614,18 @@ class MemoryRetriever:
                 )
             return tuple(built)
 
-    def recall_episodes_with_trace(
+    def _rank_episodes_hybrid(
         self,
-        scope: IdentityScope,
+        episodes,
         query: str,
         *,
-        limit: int | None = None,
-        max_chars: int | None = None,
-        exclude_session_id: str | None = None,
-        covered_message_ids: Iterable[str] = (),
         query_vector=_UNSET,
-    ) -> tuple[tuple[MemorySearchHit, ...], list[dict], dict]:
-        """L0 verbatim episode hybrid retrieval (BM25 + dense embeddings) with Stage 6 dedup/budget packing."""
+    ) -> tuple[list[tuple], dict[str, float]]:
+        """Calibrated BM25 + dense embedding hybrid ranking for L0 verbatim episodes."""
         from .memory_episodes import cached_episode_embedding
 
-        self._require_scope(scope)
-        limit = self.context_config.episode_limit if limit is None else limit
-        max_chars = self.context_config.episode_max_chars if max_chars is None else max_chars
-        if not is_personal_scope(scope) or not query.strip() or limit <= 0 or max_chars <= 0:
-            return (), [], {"enabled": True, "mode": "l0_l1_entity_chrono_rerank", "input_candidates": 0, "output_candidates": 0, "rerank_changes": 0}
-
-        episodes = self._load_episodes_readonly(scope, exclude_session_id=exclude_session_id)
-        if not episodes:
-            return (), [], {"enabled": True, "mode": "l0_l1_entity_chrono_rerank", "input_candidates": 0, "output_candidates": 0, "rerank_changes": 0}
-
+        if not episodes or not query.strip():
+            return [], {}
         candidate_limit = self.config.rrf_candidate_limit
         bm25_ranked = self._episode_index.rank(episodes, query)
         bm25_top = bm25_ranked[:candidate_limit]
@@ -491,6 +633,7 @@ class MemoryRetriever:
             ep.episode_id: (rank, float(score))
             for rank, (ep, score) in enumerate(bm25_top, 1)
         }
+        max_bm25 = max((score for _, (_, score) in bm25_map.items()), default=0.0)
 
         vec_map: dict[str, tuple[int, float]] = {}
         raw_vec_scores: dict[str, float] = {}
@@ -523,11 +666,12 @@ class MemoryRetriever:
         by_id = {ep.episode_id: ep for ep in episodes}
         merged_ids = set(bm25_map) | set(vec_map)
         if not merged_ids:
-            return (), [], {"enabled": True, "mode": "l0_l1_provenance_dedup", "input_candidates": 0, "output_candidates": 0, "rerank_changes": 0}
+            return [], raw_vec_scores
 
         use_rrf = bool(vec_map)
         rrf_k = self.config.rrf_k
-        covered = set(covered_message_ids)
+        thresh = self.config.episode_vector_min_similarity
+        thresh_span = max(1e-6, 1.0 - thresh)
         pre_rerank: list[tuple] = []
         for ep_id in merged_ids:
             ep = by_id[ep_id]
@@ -540,8 +684,13 @@ class MemoryRetriever:
             if use_rrf:
                 rrf_b = (0.85 / (rrf_k + b_rank)) if b_rank is not None else 0.0
                 rrf_v = (1.35 / (rrf_k + v_rank)) if v_rank is not None else 0.0
-                cos_b = 0.015 * max(0.0, v_score) if v_score is not None else 0.0
-                base_score = rrf_b + rrf_v + cos_b
+                norm_b = (b_score / max_bm25) if (b_rank is not None and max_bm25 > 0.0) else 0.0
+                norm_v = (
+                    max(0.0, (v_score - thresh) / thresh_span)
+                    if (v_score is not None and v_score >= thresh)
+                    else 0.0
+                )
+                base_score = rrf_b + rrf_v + 0.015 * norm_b + 0.025 * norm_v
             else:
                 base_score = b_score
             if b_rank is not None and v_rank is not None:
@@ -553,9 +702,54 @@ class MemoryRetriever:
             pre_rerank.append((ep, base_score, b_rank, b_score, v_rank, v_score, mode))
 
         pre_rerank.sort(key=lambda row: (-row[1], -row[0].occurred_at, row[0].episode_id))
-        pre_order = [row[0].episode_id for row in pre_rerank]
+        return pre_rerank, raw_vec_scores
 
-        # Stage 6: entity-affinity + query-intent temporal/change alignment + provenance-aware reranking
+    def _finalize_episode_recall(
+        self,
+        episodes,
+        pre_rerank: list[tuple],
+        raw_vec_scores: dict[str, float],
+        query: str,
+        *,
+        limit: int,
+        max_chars: int,
+        covered_message_ids: Iterable[str] = (),
+        ppr_scores: dict[str, float] | None = None,
+        stage6_mode: str = "hipporag2_ppr_entity_bridge",
+        extra_stage6: dict | None = None,
+    ) -> tuple[tuple[MemorySearchHit, ...], list[dict], dict]:
+        if not pre_rerank and not ppr_scores:
+            return (), [], {"enabled": True, "mode": stage6_mode, "input_candidates": 0, "output_candidates": 0, "rerank_changes": 0}
+
+        pre_order = [row[0].episode_id for row in pre_rerank]
+        covered = set(covered_message_ids)
+        by_id = {ep.episode_id: ep for ep in episodes}
+
+        # Apply HippoRAG 2 1-hop entity-bridge PPR boost & promotions for L0 episodes
+        max_ep_score = max((row[1] for row in pre_rerank), default=0.0)
+        ppr_scale = (self.config.graph_ppr_weight * max_ep_score) if max_ep_score > 0.0 else 0.0
+        working = list(pre_rerank)
+        existing_ep_ids = {row[0].episode_id for row in working}
+        ppr_expanded_l0 = 0
+        if ppr_scores and ppr_scale > 0.0:
+            ep_bridge_min_cos = max(0.18, self.config.episode_vector_min_similarity * 0.55)
+            bridge_eps = sorted(
+                (
+                    (float(val), by_id[nid[3:]])
+                    for nid, val in ppr_scores.items()
+                    if nid.startswith("ep:")
+                    and val >= 0.28
+                    and nid[3:] in by_id
+                    and nid[3:] not in existing_ep_ids
+                    and (raw_vec_scores.get(nid[3:]) is None or raw_vec_scores[nid[3:]] >= ep_bridge_min_cos)
+                ),
+                key=lambda pair: (-pair[0], -pair[1].occurred_at, pair[1].episode_id),
+            )
+            for val, ep in bridge_eps[: self.config.graph_max_added]:
+                working.append((ep, ppr_scale * val, None, 0.0, None, raw_vec_scores.get(ep.episode_id), "graph_bridge"))
+                ppr_expanded_l0 += 1
+
+        # Stage 6: HippoRAG 2 PPR boost + entity-affinity + temporal/change alignment + provenance dedup
         query_entities = tuple(
             dict.fromkeys(
                 tok
@@ -572,26 +766,31 @@ class MemoryRetriever:
         query_wants_change = bool(_change_cue_re.search(query))
         ep_order_map = {ep.episode_id: idx for idx, ep in enumerate(episodes, 1)}
         reranked = []
-        for ep, base_score, b_rank, b_score, v_rank, v_score, mode in pre_rerank:
+        for ep, base_score, b_rank, b_score, v_rank, v_score, mode in working:
             in_l1 = ep.user_message_id in covered
             factor = 0.90 if in_l1 else 1.0
             if query_entities:
                 ent_hits = sum(1 for ent in query_entities if _contains(ep.search_text, ent))
-                factor *= 1.0 + 0.14 * (ent_hits / len(query_entities))
+                if ent_hits > 0:
+                    factor *= 1.0 + 0.08 * (ent_hits / len(query_entities))
+                    if any(_contains(ep.search_text[:60], ent) for ent in query_entities):
+                        factor *= 1.04
             if query_wants_change and _change_cue_re.search(ep.search_text):
                 factor *= 1.08
-            final_score = base_score * factor
-            reranked.append((ep, final_score, base_score, b_rank, b_score, v_rank, v_score, mode, in_l1))
+            ppr_val = float(ppr_scores.get(f"ep:{ep.episode_id}", 0.0)) if ppr_scores else 0.0
+            boosted_base = base_score + (ppr_scale * ppr_val if (mode != "graph_bridge" and ppr_val > 0.0) else 0.0)
+            final_score = boosted_base * factor
+            reranked.append((ep, final_score, base_score, b_rank, b_score, v_rank, v_score, mode, in_l1, ppr_val))
         reranked.sort(key=lambda row: (-row[1], -row[0].occurred_at, row[0].episode_id))
-        post_order = [row[0].episode_id for row in reranked]
-        rerank_changes = sum(1 for a, b in zip(pre_order, post_order) if a != b)
+        post_order = [row[0].episode_id for row in reranked[: len(pre_order)]]
+        rerank_changes = sum(1 for a, b in zip(pre_order, post_order) if a != b) + ppr_expanded_l0
 
         query_terms = _terms(query, config=self.config)
         selected_pairs: list[tuple[int, int, MemorySearchHit]] = []
         candidates: list[dict] = []
         seen_texts: set[str] = set()
         used_chars = 0
-        for rank_idx, (ep, score, base_score, b_rank, b_score, v_rank, v_score, mode, in_l1) in enumerate(reranked, 1):
+        for rank_idx, (ep, score, base_score, b_rank, b_score, v_rank, v_score, mode, in_l1, ppr_val) in enumerate(reranked, 1):
             norm_disp = _normal(ep.display_text)
             exclusion_reason = None
             selected = False
@@ -607,7 +806,8 @@ class MemoryRetriever:
                 selected = True
                 ep_seq = ep_order_map.get(ep.episode_id, 0)
                 base_reason = (
-                    "L0原话混合检索" if mode == "hybrid"
+                    "L0实体桥接图扩展" if mode == "graph_bridge"
+                    else "L0原话混合检索" if mode == "hybrid"
                     else "L0原话语义向量匹配" if mode == "vector"
                     else "L0原话BM25匹配"
                 )
@@ -651,6 +851,7 @@ class MemoryRetriever:
                     vector_score=v_score,
                     vector_rank=v_rank,
                     retrieval_mode=mode,
+                    ppr_score=round(ppr_val, 4),
                     covered_by_l1=in_l1,
                     score=score,
                     rank=rank_idx,
@@ -665,13 +866,216 @@ class MemoryRetriever:
 
         stage6_meta = {
             "enabled": True,
-            "mode": "l0_l1_entity_chrono_rerank",
+            "mode": stage6_mode,
             "input_candidates": len(pre_rerank),
             "output_candidates": len(reranked),
             "rerank_changes": rerank_changes,
+            "ppr_expanded_l0": ppr_expanded_l0,
             "l0_selected": len(hits),
         }
+        if extra_stage6:
+            stage6_meta.update(extra_stage6)
         return tuple(hits), candidates, stage6_meta
+
+    def recall_episodes_with_trace(
+        self,
+        scope: IdentityScope,
+        query: str,
+        *,
+        limit: int | None = None,
+        max_chars: int | None = None,
+        exclude_session_id: str | None = None,
+        covered_message_ids: Iterable[str] = (),
+        query_vector=_UNSET,
+    ) -> tuple[tuple[MemorySearchHit, ...], list[dict], dict]:
+        """L0 verbatim episode hybrid retrieval (BM25 + dense embeddings) with Stage 6 dedup/budget packing."""
+        self._require_scope(scope)
+        limit = self.context_config.episode_limit if limit is None else limit
+        max_chars = self.context_config.episode_max_chars if max_chars is None else max_chars
+        if not is_personal_scope(scope) or not query.strip() or limit <= 0 or max_chars <= 0:
+            return (), [], {"enabled": True, "mode": "hipporag2_ppr_entity_bridge", "input_candidates": 0, "output_candidates": 0, "rerank_changes": 0}
+
+        episodes = self._load_episodes_readonly(scope, exclude_session_id=exclude_session_id)
+        if not episodes:
+            return (), [], {"enabled": True, "mode": "hipporag2_ppr_entity_bridge", "input_candidates": 0, "output_candidates": 0, "rerank_changes": 0}
+
+        pre_rerank, raw_vec_scores = self._rank_episodes_hybrid(episodes, query, query_vector=query_vector)
+        if not pre_rerank:
+            return (), [], {"enabled": True, "mode": "hipporag2_ppr_entity_bridge", "input_candidates": 0, "output_candidates": 0, "rerank_changes": 0}
+
+        ppr_scores = None
+        bridge_entities: tuple[str, ...] = ()
+        if self.config.graph_expansion_enabled:
+            from agent.core.memory.memory_graph import EntityBridgeGraph
+
+            graph = EntityBridgeGraph.from_memories(episodes=episodes, config=self.config)
+            max_sc = max((row[1] for row in pre_rerank), default=0.0)
+            if max_sc > 0.0:
+                seeds = {
+                    f"ep:{row[0].episode_id}": row[1] / max_sc
+                    for row in pre_rerank[: self.config.graph_max_seeds]
+                }
+                ppr_res = graph.expand_ppr(
+                    seeds, query=query, config=self.config, max_seeds=self.config.graph_max_seeds
+                )
+                ppr_scores = ppr_res.scores
+                bridge_entities = ppr_res.bridge_entities
+
+        return self._finalize_episode_recall(
+            episodes,
+            pre_rerank,
+            raw_vec_scores,
+            query,
+            limit=limit,
+            max_chars=max_chars,
+            covered_message_ids=covered_message_ids,
+            ppr_scores=ppr_scores,
+            extra_stage6={"ppr_bridge_entities": list(bridge_entities)},
+        )
+
+    def recall_hierarchical(
+        self,
+        scope: IdentityScope,
+        query: str,
+        *,
+        limit: int | None = None,
+        episode_limit: int | None = None,
+        episode_max_chars: int | None = None,
+        exclude_card_ids: Iterable[str] | None = None,
+        exclude_session_id: str | None = None,
+        query_vector=_UNSET,
+    ) -> tuple[tuple[MemorySearchHit, ...], list[dict], tuple[MemorySearchHit, ...], list[dict], tuple[str, ...], dict]:
+        """Unified L1+L0 recall with HippoRAG 2 joint Entity-Bridge 1-hop Local PPR expansion."""
+        self._require_scope(scope)
+        limit = self.context_config.experience_limit if limit is None else limit
+        episode_limit = self.context_config.episode_limit if episode_limit is None else episode_limit
+        episode_max_chars = self.context_config.episode_max_chars if episode_max_chars is None else episode_max_chars
+        terms = _terms(query, config=self.config)
+        empty_s6 = {
+            "enabled": True,
+            "mode": "hipporag2_ppr_entity_bridge",
+            "input_candidates": 0,
+            "output_candidates": 0,
+            "rerank_changes": 0,
+            "l0_selected": 0,
+        }
+        if not is_personal_scope(scope) or not query.strip():
+            return (), [], (), [], terms, empty_s6
+
+        q_vec = self.embed_query(query) if query_vector is _UNSET else query_vector
+
+        if exclude_card_ids is None:
+            excluded = {hit.card_id for hit in self.pinned_preferences(scope) if hit.card_id}
+        else:
+            excluded = {cid for cid in exclude_card_ids if cid}
+
+        cards = list(self._cards(scope))
+        eligible = [card for card in cards if card.status.value == "active" and card.card_id not in excluded]
+        requested = {c.payload.get("subject") for c in eligible if _entity_match(c, query)}
+        allowed_l1 = [card for card in eligible if _card_subject_allowed(card, requested)]
+
+        l1_hybrid: list[tuple[UserMemoryItem, dict]] = []
+        l1_raw_vec: dict[str, float] = {}
+        if limit > 0 and eligible:
+            l1_hybrid, l1_raw_vec = self._rank_hybrid(
+                eligible, query, candidate_limit=self.config.rrf_candidate_limit, query_vector=q_vec
+            )
+
+        episodes = ()
+        l0_pre: list[tuple] = []
+        l0_raw_vec: dict[str, float] = {}
+        if episode_limit > 0 and episode_max_chars > 0:
+            episodes = self._load_episodes_readonly(scope, exclude_session_id=exclude_session_id)
+            if episodes:
+                l0_pre, l0_raw_vec = self._rank_episodes_hybrid(episodes, query, query_vector=q_vec)
+
+        # Joint HippoRAG 2 Entity-Bridge 1-hop Local PPR across allowed L1 cards + L0 episodes
+        ppr_scores: dict[str, float] = {}
+        bridge_entities: tuple[str, ...] = ()
+        if self.config.graph_expansion_enabled and (l1_hybrid or l0_pre):
+            from agent.core.memory.memory_graph import EntityBridgeGraph
+
+            graph = EntityBridgeGraph.from_memories(
+                cards=allowed_l1, episodes=episodes, config=self.config
+            )
+            seeds: dict[str, float] = {}
+            max_l1 = max((meta["score"] for _, meta in l1_hybrid), default=0.0)
+            if max_l1 > 0.0:
+                for card, meta in l1_hybrid[: self.config.graph_max_seeds]:
+                    seeds[f"card:{card.card_id}"] = meta["score"] / max_l1
+            max_l0 = max((row[1] for row in l0_pre), default=0.0)
+            if max_l0 > 0.0:
+                for row in l0_pre[: max(4, self.config.graph_max_seeds - 2)]:
+                    seeds[f"ep:{row[0].episode_id}"] = 0.9 * (row[1] / max_l0)
+            if seeds:
+                ppr_res = graph.expand_ppr(
+                    seeds,
+                    query=query,
+                    config=self.config,
+                    max_seeds=self.config.graph_max_seeds * 2,
+                )
+                ppr_scores = ppr_res.scores
+                bridge_entities = ppr_res.bridge_entities
+
+        l1_expanded = 0
+        l1_rerank_changes = 0
+        if l1_hybrid:
+            l1_hybrid, l1_expanded, l1_rerank_changes = self._apply_l1_ppr_expansion(
+                allowed_l1, l1_hybrid, l1_raw_vec, query, external_ppr_scores=ppr_scores
+            )
+
+        l1_hits: tuple[MemorySearchHit, ...] = ()
+        l1_candidates: list[dict] = []
+        if limit > 0:
+            l1_hits, l1_candidates = self._finalize_l1_recall(
+                scope,
+                query,
+                limit=limit,
+                cards=cards,
+                excluded=excluded,
+                hybrid_ranked=l1_hybrid,
+                raw_vector_scores=l1_raw_vec,
+            )
+
+        l0_hits: tuple[MemorySearchHit, ...] = ()
+        l0_candidates: list[dict] = []
+        stage6_meta = dict(empty_s6)
+        if episode_limit > 0 and episode_max_chars > 0 and episodes and (l0_pre or ppr_scores):
+            covered_msg_ids = tuple(
+                ref.partition(":")[2]
+                for h in l1_hits
+                for ref in getattr(h, "evidence_refs", ())
+                if ref.startswith("message:")
+            )
+            l0_hits, l0_candidates, stage6_meta = self._finalize_episode_recall(
+                episodes,
+                l0_pre,
+                l0_raw_vec,
+                query,
+                limit=episode_limit,
+                max_chars=episode_max_chars,
+                covered_message_ids=covered_msg_ids,
+                ppr_scores=ppr_scores,
+                stage6_mode="hipporag2_ppr_entity_bridge",
+                extra_stage6={
+                    "ppr_bridge_entities": list(bridge_entities),
+                    "ppr_expanded_l1": l1_expanded,
+                },
+            )
+            stage6_meta["input_candidates"] = len(l1_hybrid) + len(l0_pre)
+            stage6_meta["output_candidates"] = len(l1_hybrid) + len(l0_candidates)
+            stage6_meta["rerank_changes"] = int(stage6_meta.get("rerank_changes", 0)) + l1_rerank_changes
+        else:
+            stage6_meta.update(
+                input_candidates=len(l1_hybrid),
+                output_candidates=len(l1_hybrid),
+                rerank_changes=l1_rerank_changes,
+                ppr_bridge_entities=list(bridge_entities),
+                ppr_expanded_l1=l1_expanded,
+                ppr_expanded_l0=0,
+            )
+
+        return l1_hits, l1_candidates, l0_hits, l0_candidates, terms, stage6_meta
 
 
     def search(self, scope: IdentityScope, query: str, *, source: str = "all",

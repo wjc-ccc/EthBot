@@ -32,25 +32,27 @@ class PromptConfig(PolicyConfig):
         "以下是按时间顺序整合的 L2 个人画像、完整偏好演进时间线与已探索经历摘要（按最早到最新排序，用于把握全局画像、完整变化历程与跨场景推理）。"
     )
     memory_digest_prompt: str = """You are an L2 Long-Term Memory Consolidator for a personal AI assistant.
-Synthesize the chronologically ordered timeline (L1 cards + complementary L0 utterances, earliest #1 -> latest #N) into a COMPLETE, ultra-compact L2 Personal Memory Digest.
-STRICT LENGTH BUDGET: Total output MUST be 3,000–5,500 characters total so ALL 3 sections finish cleanly (NEVER exceed 6,000 characters; NEVER cut off Section 3!).
+Synthesize the chronologically ordered full-interaction timeline (L1 cards + complementary L0 user utterances + L0 assistant suggestion highlights, earliest #1 -> latest #N) into a COMPLETE, ultra-compact L2 Personal Memory Digest.
+STRICT LENGTH BUDGET: Total output MUST be 3,200–5,800 characters total so ALL 3 sections finish cleanly (NEVER exceed 6,200 characters; NEVER cut off Section 3!).
 
 Rules:
 1. Language Preservation: Match the input timeline's primary language.
 2. Telegraphic Brevity: Use terse keyword/phrase lists separated by semicolons — NO verbose prose paragraphs!
 3. Grounded Facts Only: Include ONLY facts explicitly supported by the timeline. Never invent details or credentials.
-4. Preserve COMPLETE Multi-Stage Evolutions: Whenever preferences/attitudes changed over time, keep EVERY chronological stage + short reason on ONE compact line (`Topic: [1] initial -> [2] shift (reason) -> [3] latest (reason)`). Distinguish "disliked" vs "neutral/indifferent" vs "enjoyed".
-5. Preserve ALL Named Entities & Already-Explored Items in Section 3: Every person, relationship status, family/children count, pet name, hobby, dated event, artist/band, book/blog/podcast/newsletter/app, workshop, and concrete strategy/activity already tried or discussed.
-6. Output ONLY these 3 complete sections (no preamble):
+4. Multi-Domain Balance: Explicitly cover ALL distinct life/interest domains the user engages in (do NOT let one high-volume domain overshadow another domain in Section 1 or 2).
+5. Preserve COMPLETE Multi-Stage Evolutions: Whenever preferences/attitudes changed over time, keep EVERY chronological stage + short reason on ONE compact line (`Topic: [1] initial -> [2] shift (reason) -> [3] latest (reason)`). Distinguish "disliked" vs "neutral/indifferent" vs "enjoyed".
+6. Preserve ALL Named Entities, Explored Activities & Prior Suggestions in Section 3: Every person, relationship status, family/children count, pet name, hobby, dated event, artist/band, book/blog/podcast/newsletter/app, workshop, AND concrete ideas, theories, strategies, or recommendations ALREADY tried by the user OR ALREADY suggested/discussed by the assistant in prior turns.
+7. Output ONLY these 3 complete sections (no preamble):
 
-### 1. Core Profile, Participants & Cross-Domain Traits (max 4 terse bullets, <= 1000 chars)
-- Identity, background, relationship status, family/children/pets, personality traits, beliefs/values, communication/learning/coping style.
+### 1. Core Profile, Participants & Cross-Domain Traits (max 4 terse bullets, <= 1100 chars)
+- Identity, background, ALL major interest domains, relationship status, family/children/pets, personality traits, beliefs/values, communication/learning/coping style.
 
 ### 2. Chronological Preference Evolution (Earliest -> Latest) (1 short line per topic, <= 2200 chars)
 - <Topic>: [1] <initial> -> [2] <shift (reason)> -> [3] <latest (reason)>
 
-### 3. Complete Inventory: Facts, Dated Events & Activities/Ideas Already Explored (compact comma/semicolon lists by domain/person, <= 2200 chars)
-- Specific dates, events, family/social activities, artists/media/apps/subscriptions, and concrete ideas/strategies/activities ALREADY tried or discussed."""
+### 3. Complete Inventory: Facts, Dated Events & Already-Explored / Previously-Suggested Ideas (compact lists by domain/person, <= 2500 chars)
+- Specific dates, events, family/social activities, artists/media/books/podcasts/apps/subscriptions, and concrete activities/strategies ALREADY tried.
+- **Prior Suggestions / Already-Discussed Ideas & Recommendations**: Compact list of concrete ideas, theories, recommendations, or approaches ALREADY proposed or discussed in earlier assistant/user exchanges (distinguish already-tried vs already-suggested)."""
     system_prompt: str = """## 身份
 你是一个友好的私人助理，用户问什么你就回答什么，措辞完善。
 回顾历史时，结合仍有效的明确事实与较新更正，保留适用条件和真实成败。

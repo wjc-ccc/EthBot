@@ -29,6 +29,24 @@ class MemoryBM25:
             "t" + value.encode("utf-8").hex() for value in _terms(text, unique=False, config=self.config)
         ]
 
+    @staticmethod
+    def _card_fields(card) -> tuple[str, str, str, str]:
+        payload = card.payload or {}
+        raw_subject = str(payload.get("subject") or "").strip()
+        subject = "" if raw_subject.casefold() in {"user", "assistant"} else raw_subject
+        keywords = " ".join(card.keywords)
+        raw_attr = str(payload.get("attribute") or "").strip()
+        attribute = raw_attr.replace("_", " ").replace("-", " ")
+        body_parts = [
+            str(v)
+            for k, v in payload.items()
+            if k not in {"subject", "attribute"} and v is not None and str(v).strip()
+        ]
+        if not body_parts:
+            body_parts = [str(v) for v in payload.values() if v is not None and str(v).strip()]
+        body = " ".join(body_parts)
+        return subject, keywords, attribute, body
+
     def rank(self, cards, query):
         if not cards:
             return []
@@ -50,18 +68,23 @@ class MemoryBM25:
             if conn is None:
                 conn = sqlite3.connect(":memory:", check_same_thread=False)
                 conn.execute(
-                    "CREATE VIRTUAL TABLE cards USING fts5(identity UNINDEXED,keywords,body)"
+                    "CREATE VIRTUAL TABLE cards USING fts5(identity UNINDEXED,subject,keywords,attribute,body)"
                 )
-                conn.executemany(
-                    "INSERT INTO cards(identity,keywords,body) VALUES (?,?,?)",
-                    (
+                rows = []
+                for c in cards:
+                    subj, kws, attr, body = self._card_fields(c)
+                    rows.append(
                         (
                             c.card_id,
-                            " ".join(self._encoded(" ".join(c.keywords))),
-                            " ".join(self._encoded(" ".join(c.payload.values()))),
+                            " ".join(self._encoded(subj)),
+                            " ".join(self._encoded(kws)),
+                            " ".join(self._encoded(attr)),
+                            " ".join(self._encoded(body)),
                         )
-                        for c in cards
-                    ),
+                    )
+                conn.executemany(
+                    "INSERT INTO cards(identity,subject,keywords,attribute,body) VALUES (?,?,?,?,?)",
+                    rows,
                 )
                 self._cache[key] = conn
                 if len(self._cache) > self.config.bm25_cache_size:
@@ -70,8 +93,14 @@ class MemoryBM25:
             match = " OR ".join('"' + token + '"' for token in dict.fromkeys(tokens))
             values = dict(
                 conn.execute(
-                    "SELECT identity,-bm25(cards,0,?,?) FROM cards WHERE cards MATCH ?",
-                    (self.config.bm25_keyword_weight, self.config.bm25_body_weight, match),
+                    "SELECT identity,-bm25(cards,0,?,?,?,?) FROM cards WHERE cards MATCH ?",
+                    (
+                        self.config.bm25_subject_weight,
+                        self.config.bm25_keyword_weight,
+                        self.config.bm25_attribute_weight,
+                        self.config.bm25_body_weight,
+                        match,
+                    ),
                 )
             )
         requested = {c.payload.get("subject") for c in cards if _entity_match(c, query)}

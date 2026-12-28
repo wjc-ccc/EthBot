@@ -16,9 +16,9 @@ _EXCLUDED_ASSISTANT_SOURCES = frozenset(
     {"system_injected", "failed_turn_partial", "gateway_generated"}
 )
 _SEARCH_USER_CHARS = 1600
-_SEARCH_ASSISTANT_CHARS = 900
+_SEARCH_ASSISTANT_CHARS = 1100
 _DISPLAY_USER_CHARS = 900
-_DISPLAY_ASSISTANT_CHARS = 450
+_DISPLAY_ASSISTANT_CHARS = 550
 
 
 @dataclass(frozen=True)
