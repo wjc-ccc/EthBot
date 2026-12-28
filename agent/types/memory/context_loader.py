@@ -11,11 +11,11 @@ class MemoryContextConfig:
     """每轮注入模型的常驻偏好与按需卡片条数上限。"""
 
     directory: str = "memory"
-    experience_limit: int = 10
+    experience_limit: int = 8
     pinned_preference_limit: int = 8
     pinned_preference_max_chars: int = 1200
-    episode_limit: int = 8
-    episode_max_chars: int = 4000
+    episode_limit: int = 6
+    episode_max_chars: int = 3200
     project_filenames: tuple[str, ...] = ("project.md", "AGENTS.md", "CLAUDE.md")
     policy_filenames: tuple[str, ...] = ("POLICY.md",)
 

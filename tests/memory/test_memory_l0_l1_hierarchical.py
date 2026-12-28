@@ -275,10 +275,11 @@ def test_l2_digest_consolidation_chronology_and_manual_injection(tmp_path):
     )
     scope = IdentityScope(tenant_id="cli", user_id="u1")
 
-    # Commit 3 turns chronologically showing a 3-stage preference evolution
+    # Commit 3 turns chronologically showing a 3-stage preference evolution + 1 unextracted L0 turn
     _commit_turn(storage, scope, "s1", "t1", "I initially loved speed-dating events.", ts_ms=1_700_000_001_000)
     _commit_turn(storage, scope, "s1", "t2", "Later I disliked speed-dating because it felt awkward.", ts_ms=1_700_000_002_000)
     _commit_turn(storage, scope, "s1", "t3", "Surprisingly I enjoyed a relaxed speed-dating event again!", ts_ms=1_700_000_003_000)
+    _commit_turn(storage, scope, "s1", "t4", "I also saw Matt Patterson live at a concert.", ts_ms=1_700_000_004_000)
 
     cards = [
         UserMemoryItem(
@@ -324,17 +325,17 @@ def test_l2_digest_consolidation_chronology_and_manual_injection(tmp_path):
                     "- Values authentic, relaxed social interactions.\n\n"
                     "### 2. Chronological Preference Evolution (Earliest -> Latest)\n"
                     "- Speed-dating: [1] initially loved -> [2] disliked (felt awkward) -> [3] enjoyed relaxed event again.\n\n"
-                    "### 3. Key Facts, Dated Events & Activities/Ideas Already Explored\n"
-                    "- Attended multiple speed-dating events. </memory-digest>"
+                    "### 3. Complete Inventory: Facts, Dated Events & Activities/Ideas Already Explored\n"
+                    "- Attended speed-dating events; saw Matt Patterson live. </memory-digest>"
                 )
             )
 
     consolidator = MemoryDigestConsolidator(storage, _DigestModel(), min_cards=3)
     res1 = consolidator.run_once(scope)
     assert res1.updated == 1 and res1.errors == 0
-    # Verify chronological ordering in consolidator prompt (#1 before #2 before #3 even though c3 was inserted first)
+    # Verify chronological ordering + inclusion of unextracted L0 episode t4 in consolidator prompt
     prompt = seen_prompts[0]
-    assert prompt.index("initially loved") < prompt.index("felt awkward") < prompt.index("relaxed speed-dating")
+    assert prompt.index("initially loved") < prompt.index("felt awkward") < prompt.index("relaxed speed-dating") < prompt.index("Matt Patterson")
 
     # Idempotent no-op when cards haven't changed
     res2 = consolidator.run_once(scope)

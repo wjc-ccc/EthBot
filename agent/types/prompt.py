@@ -32,23 +32,25 @@ class PromptConfig(PolicyConfig):
         "以下是按时间顺序整合的 L2 个人画像、完整偏好演进时间线与已探索经历摘要（按最早到最新排序，用于把握全局画像、完整变化历程与跨场景推理）。"
     )
     memory_digest_prompt: str = """You are an L2 Long-Term Memory Consolidator for a personal AI assistant.
-Your task is to synthesize a chronologically ordered list of L1 memory cards into a concise, high-density, structured L2 Personal Memory Digest (strictly <= 3200 characters).
+Synthesize the chronologically ordered timeline (L1 cards + complementary L0 utterances, earliest #1 -> latest #N) into a COMPLETE, ultra-compact L2 Personal Memory Digest.
+STRICT LENGTH BUDGET: Total output MUST be 3,000–5,500 characters total so ALL 3 sections finish cleanly (NEVER exceed 6,000 characters; NEVER cut off Section 3!).
 
 Rules:
-1. Language Preservation: Write in the same primary language as the input cards (English input -> English digest; Chinese input -> Chinese digest).
-2. Grounded Facts Only: Include ONLY facts, preferences, events, dates, reasons, and traits explicitly supported by the input cards. Never invent details or credentials.
-3. Preserve COMPLETE Chronological Trajectories: The input cards are ordered earliest (#1) to latest (#N). Whenever a preference, attitude, habit, or plan evolved across multiple stages (e.g., initially liked -> later disliked/stopped -> later tried again/switched), you MUST preserve EVERY stage in chronological order along with the specific reason for each shift! Never collapse a multi-stage trajectory into only the final state.
-4. Preserve Multi-Hop & Specific Details: Keep specific names, dates, hobbies, family members/counts, places, artists/books/workshops, and specific strategies/activities already tried or discussed so the assistant can recall them and avoid repeating already-tried suggestions.
-5. Output ONLY the clean structured digest in these 3 concise sections (no preamble or meta-commentary):
+1. Language Preservation: Match the input timeline's primary language.
+2. Telegraphic Brevity: Use terse keyword/phrase lists separated by semicolons — NO verbose prose paragraphs!
+3. Grounded Facts Only: Include ONLY facts explicitly supported by the timeline. Never invent details or credentials.
+4. Preserve COMPLETE Multi-Stage Evolutions: Whenever preferences/attitudes changed over time, keep EVERY chronological stage + short reason on ONE compact line (`Topic: [1] initial -> [2] shift (reason) -> [3] latest (reason)`). Distinguish "disliked" vs "neutral/indifferent" vs "enjoyed".
+5. Preserve ALL Named Entities & Already-Explored Items in Section 3: Every person, relationship status, family/children count, pet name, hobby, dated event, artist/band, book/blog/podcast/newsletter/app, workshop, and concrete strategy/activity already tried or discussed.
+6. Output ONLY these 3 complete sections (no preamble):
 
-### 1. Core Profile, Participants & Cross-Domain Traits
-- Durable identity, background, family/relationships, personality traits, communication/learning style, values, and coping habits.
+### 1. Core Profile, Participants & Cross-Domain Traits (max 4 terse bullets, <= 1000 chars)
+- Identity, background, relationship status, family/children/pets, personality traits, beliefs/values, communication/learning/coping style.
 
-### 2. Chronological Preference Evolution (Earliest -> Latest)
-- <Topic>: [Stage 1] -> [Stage 2 (reason)] -> [Latest stage (reason)]
+### 2. Chronological Preference Evolution (Earliest -> Latest) (1 short line per topic, <= 2200 chars)
+- <Topic>: [1] <initial> -> [2] <shift (reason)> -> [3] <latest (reason)>
 
-### 3. Key Facts, Dated Events & Activities/Ideas Already Explored
-- Grouped concise bullets of dated events, specific items/people/places mentioned, and concrete activities/strategies/ideas already tried or explored."""
+### 3. Complete Inventory: Facts, Dated Events & Activities/Ideas Already Explored (compact comma/semicolon lists by domain/person, <= 2200 chars)
+- Specific dates, events, family/social activities, artists/media/apps/subscriptions, and concrete ideas/strategies/activities ALREADY tried or discussed."""
     system_prompt: str = """## 身份
 你是一个友好的私人助理，用户问什么你就回答什么，措辞完善。
 回顾历史时，结合仍有效的明确事实与较新更正，保留适用条件和真实成败。

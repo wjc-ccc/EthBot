@@ -555,7 +555,7 @@ class MemoryRetriever:
         pre_rerank.sort(key=lambda row: (-row[1], -row[0].occurred_at, row[0].episode_id))
         pre_order = [row[0].episode_id for row in pre_rerank]
 
-        # Stage 6: entity-affinity + provenance-aware reranking + chronological presentation
+        # Stage 6: entity-affinity + query-intent temporal/change alignment + provenance-aware reranking
         query_entities = tuple(
             dict.fromkeys(
                 tok
@@ -563,6 +563,13 @@ class MemoryRetriever:
                 if tok.casefold() not in self.config.stop_terms
             )
         )
+        _change_cue_re = re.compile(
+            r"\b(when|date|year|month|week|yesterday|ago|before|after|initially|originally|"
+            r"used to|stopped|discontinued|switched|changed|stepped back|no longer|anymore|"
+            r"because|reason|why|burnout|overwhelmed|instead|prefer|enjoy|dislike)\b",
+            re.IGNORECASE,
+        )
+        query_wants_change = bool(_change_cue_re.search(query))
         ep_order_map = {ep.episode_id: idx for idx, ep in enumerate(episodes, 1)}
         reranked = []
         for ep, base_score, b_rank, b_score, v_rank, v_score, mode in pre_rerank:
@@ -571,6 +578,8 @@ class MemoryRetriever:
             if query_entities:
                 ent_hits = sum(1 for ent in query_entities if _contains(ep.search_text, ent))
                 factor *= 1.0 + 0.14 * (ent_hits / len(query_entities))
+            if query_wants_change and _change_cue_re.search(ep.search_text):
+                factor *= 1.08
             final_score = base_score * factor
             reranked.append((ep, final_score, base_score, b_rank, b_score, v_rank, v_score, mode, in_l1))
         reranked.sort(key=lambda row: (-row[1], -row[0].occurred_at, row[0].episode_id))

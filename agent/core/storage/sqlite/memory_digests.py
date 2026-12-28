@@ -141,3 +141,77 @@ def format_chronological_tag(order: int, ts_ms: int) -> str:
         dt = datetime.fromtimestamp(ts_ms / 1000.0, timezone.utc)
         parts.append(dt.strftime("%Y-%m-%d"))
     return " ".join(parts)
+
+
+def chronological_l0_l1_timeline(
+    conn: sqlite3.Connection,
+    scope_key: str,
+) -> tuple[list[dict], int, str]:
+    """Build unified chronological timeline of L1 cards + complementary L0 episodes."""
+    from agent.core.memory.experience_rendering import card_text
+    from .memory_episodes import query_episodes
+
+    ordered_cards, card_fp = chronological_cards_for_digest(conn, scope_key)
+    episodes = query_episodes(conn, scope_key)
+    msg_map = message_chronology_map(conn, scope_key)
+
+    active_count = sum(1 for _, _, c in ordered_cards if c.status.value == "active")
+    l1_text_by_msg: dict[str, int] = {}
+    items: list[tuple[int, int, int, dict]] = []
+
+    for seq_idx, (order, ts_ms, card) in enumerate(ordered_cards, 1):
+        tag = format_chronological_tag(order, ts_ms) or f"#{seq_idx}"
+        text = " ".join(card_text(card).split())
+        for ref in getattr(card, "source_refs", ()):
+            if getattr(ref, "source_type", None) == "message":
+                l1_text_by_msg[ref.source_id] = l1_text_by_msg.get(ref.source_id, 0) + len(text)
+        items.append(
+            (
+                order,
+                ts_ms,
+                0,
+                {
+                    "tag": tag,
+                    "layer": "L1",
+                    "kind": card.kind.value,
+                    "subject": card.payload.get("subject") or "user",
+                    "superseded": card.status.value == "superseded",
+                    "text": text,
+                },
+            )
+        )
+
+    ep_hasher = hashlib.sha256()
+    ep_hasher.update(card_fp.encode("utf-8"))
+    for ep_idx, ep in enumerate(episodes, 1):
+        ep_hasher.update(ep.episode_id.encode("utf-8"))
+        # Extract user portion of display_text (before Assistant: if any) for compact L2 coverage
+        user_part = ep.display_text.split("\nAssistant:", 1)[0].strip()
+        user_clean = " ".join(user_part.split())
+        if len(user_clean) < 15:
+            continue
+        covered_len = l1_text_by_msg.get(ep.user_message_id, 0)
+        # Include L0 episode if not covered by L1 OR if raw user utterance has substantial detail omitted by L1
+        if covered_len == 0 or len(user_clean) > covered_len + 60:
+            order, ts_ms = msg_map.get(ep.user_message_id, (10**8 + ep_idx, ep.occurred_at))
+            tag = format_chronological_tag(order, ts_ms) or f"#{ep_idx}"
+            snippet = user_clean if len(user_clean) <= 220 else (user_clean[:219].rstrip() + "…")
+            items.append(
+                (
+                    order,
+                    ts_ms,
+                    1,
+                    {
+                        "tag": tag,
+                        "layer": "L0",
+                        "kind": "episode",
+                        "subject": "utterance",
+                        "superseded": False,
+                        "text": snippet,
+                    },
+                )
+            )
+
+    items.sort(key=lambda row: (row[0], row[1], row[2]))
+    return [row[3] for row in items], active_count, ep_hasher.hexdigest()[:16]
+

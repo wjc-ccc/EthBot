@@ -5,10 +5,9 @@ from dataclasses import dataclass
 import logging
 import threading
 
-from agent.core.memory.experience_rendering import card_text, sanitize_memory_tags
+from agent.core.memory.experience_rendering import sanitize_memory_tags
 from agent.core.storage.sqlite.memory_digests import (
-    chronological_cards_for_digest,
-    format_chronological_tag,
+    chronological_l0_l1_timeline,
     put_memory_digest,
     read_memory_digest,
 )
@@ -37,8 +36,8 @@ class MemoryDigestConsolidator:
         model,
         *,
         min_cards: int = 3,
-        max_digest_chars: int = 3600,
-        max_input_cards: int = 240,
+        max_digest_chars: int = 8500,
+        max_input_cards: int = 450,
         prompt_config: PromptConfig | None = None,
         validation_config: MemoryValidationConfig | None = None,
     ) -> None:
@@ -87,44 +86,41 @@ class MemoryDigestConsolidator:
 
     def _consolidate_scope(self, scope_key: str) -> str:
         with self.storage.db.read() as conn:
-            ordered_cards, fingerprint = chronological_cards_for_digest(conn, scope_key)
+            timeline, active_count, fingerprint = chronological_l0_l1_timeline(conn, scope_key)
             existing = read_memory_digest(conn, scope_key)
 
-        active_count = sum(1 for _, _, c in ordered_cards if c.status.value == "active")
         if active_count < self.min_cards or not fingerprint:
             return "skipped"
         if existing is not None and existing.source_fingerprint == fingerprint:
             return "skipped"
 
-        # Keep chronological order (if > max_input_cards, keep earliest + latest to preserve full arcs)
-        selected_cards = ordered_cards
-        if len(selected_cards) > self.max_input_cards:
+        overflowed = len(timeline) > self.max_input_cards
+        selected_items = timeline
+        if overflowed:
             head = self.max_input_cards // 3
             tail = self.max_input_cards - head
-            selected_cards = [*ordered_cards[:head], *ordered_cards[-tail:]]
+            selected_items = [*timeline[:head], *timeline[-tail:]]
 
         lines = [
-            "Below are the chronologically ordered memory cards (earliest to latest). "
-            "Synthesize the compact L2 Personal Profile, Chronological Preference Evolution Timeline, "
-            "and Key Facts/Events/Activities Already Explored."
+            "Below is the chronologically ordered memory timeline (earliest to latest, combining L1 structured cards and complementary L0 raw utterances). "
+            "Synthesize a compact, complete L2 Personal Memory Digest covering ALL 3 sections cleanly within budget."
         ]
-        if existing is not None and existing.content.strip():
-            lines.append("\n## Previous L2 Digest (update & enrich with any new chronological facts/changes)")
+        if overflowed and existing is not None and existing.content.strip():
+            lines.append("\n## Previous L2 Digest (preserve valid prior details & merge with new entries)")
             lines.append(existing.content.strip())
-        lines.append("\n## Chronological Memory Cards (Earliest -> Latest)")
-        for seq_idx, (order, ts_ms, card) in enumerate(selected_cards, 1):
-            tag = format_chronological_tag(order, ts_ms) or f"#{seq_idx}"
-            subject = card.payload.get("subject") or "user"
-            status_mark = " [SUPERSEDED]" if card.status.value == "superseded" else ""
-            text = " ".join(card_text(card).split())
-            lines.append(f"- [{tag} | {card.kind.value} | {subject}{status_mark}] {text}")
+        lines.append("\n## Chronological Memory Timeline (Earliest -> Latest)")
+        for item in selected_items:
+            status_mark = " [SUPERSEDED]" if item["superseded"] else ""
+            lines.append(
+                f"- [{item['tag']} | {item['layer']}:{item['kind']} | {item['subject']}{status_mark}] {item['text']}"
+            )
 
         messages = [
             {"role": "system", "content": self.prompts.memory_digest_prompt},
             {"role": "user", "content": "\n".join(lines)},
         ]
         try:
-            resp = self._model.chat(messages, temperature=0.0, max_tokens=1100)
+            resp = self._model.chat(messages, temperature=0.0, max_tokens=2400)
             raw = getattr(resp, "text", None)
             if raw is None and isinstance(resp, dict):
                 raw = resp.get("text") or resp.get("content")
