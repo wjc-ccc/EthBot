@@ -29,7 +29,7 @@ flowchart TD
 
 | 步骤 | 发生了什么 | 从哪里看 |
 | --- | --- | --- |
-| 1. 发送 | 聊天页显示你的问题，向后端发送 `POST /api/chat`。 | [submitUserText](frontier/src/stores/chat.ts) → [sendChat](frontier/src/api/chat.ts) |
+| 1. 发送 | 客户端（HTTP / CLI / 消息平台）向后端发送请求，HTTP 模式入口为 `POST /api/chat`。 | [_handle_chat](agent/core/gateway/http_api.py) |
 | 2. 排队 | 后端把网页请求转成统一消息。`ask` 等待回复，同一会话的下一条消息先排队。 | [_handle_chat](agent/core/gateway/http_api.py) → [Gateway.ask](agent/core/gateway/gateway.py) → [SessionQueue.submit](agent/core/gateway/session_queue.py) |
 | 3. 准备 | 取出历史，加上用户问题，固定本轮能用的记忆、技能和工具。 | [Agent.run_turn](agent/core/agent.py) 里的 `_prepare_turn`、`_freeze_inputs` |
 | 4. 第一次问模型 | 把需要的内容组装好。模型返回工具名 `calculator` 和参数 `(3+5)*2`。 | [PerceptionBuilder.build](agent/core/perception/perception_engine.py) → [Agent._ask_model](agent/core/agent.py) |
@@ -70,9 +70,7 @@ flowchart TD
 | 我想改…… | 先打开 | 接着看 |
 | --- | --- | --- |
 | 启动参数、默认开关 | [agent/main.py](agent/main.py) | [RuntimeConfig](agent/types/runtime.py)、[运行配置示例](runtime-config.example.json) |
-| 网页输入框、消息显示 | [ChatView.vue](frontier/src/views/ChatView.vue) | [聊天组件](frontier/src/components/chat)、[聊天状态](frontier/src/stores/chat.ts) |
-| 右栏显示的执行步骤 | [事件转文字](frontier/src/utils/emitMapper.ts) | [按轮次分组](frontier/src/stores/loop.ts)、[后端事件](agent/core/agent_loop_trace.py) |
-| 观察页里的记录 | [ObserveView.vue](frontier/src/views/ObserveView.vue) | [请求轨迹](frontier/src/api/traces.ts)、[后端查询入口](agent/core/gateway/http_api.py) |
+| HTTP / SSE 与只读观察接口 | [http_api.py](agent/core/gateway/http_api.py) | [后端事件轨迹](agent/core/agent_loop_trace.py)、[轨迹查询](agent/core/gateway/trace_modules.py) |
 | 平台接入、消息格式 | [渠道注册](agent/core/channel/registry.py) | [渠道实现](agent/core/channel)、[统一消息字段](agent/types/channel.py) |
 | 同一会话的排队和并行数 | [SessionQueue](agent/core/gateway/session_queue.py) | [GatewayConfig](agent/types/gateway.py)、[并发测试](tests/test_gateway_loop.py) |
 | 模型选择、重试次数和迭代上限 | [模型注册](agent/core/model/registry.py) | [LoopConfig](agent/types/agent_loop.py)、[重试位置](agent/core/agent.py) |
@@ -96,31 +94,6 @@ flowchart TD
 
 **想加一个工具？** 参考 [CalculatorTool](agent/core/tools/calculator_tools.py) 写参数和 `execute`，在 [builtin_tools.py](agent/types/builtin_tools.py) 声明读写、权限和超时，再交给对应模块的 `get_tools()`。现成的离线示例见 [工具测试](tests/action/test_tools.py)。
 
-### 两个看起来相似的入口
-
-- **聊天界面**在 [frontier/](frontier)。回答来自 `POST /api/chat`，右栏过程来自 [GET /api/events](frontier/src/api/events.ts)。右栏出现 `turn_end` 表示模型已给出答案，此时还要提交数据库。
-- **评测看板**在 [frontend/golden-dashboard/](frontend/golden-dashboard)，由 [serve_golden_dashboard.py](scripts/serve_golden_dashboard.py) 启动。评测脚本集中在 [scripts/](scripts)，其中 [evaluation_agent.py](scripts/evaluation_agent.py) 复用正式的 `Agent.run_turn`。
-
-| 数据 | 本机位置 | 内容 |
-| --- | --- | --- |
-| 日常运行 | `data/agent.db` | 由 [schema.sql](agent/core/storage/sqlite/schema.sql) 在空库直接建表。启动不会导入历史库或评测数据。 |
-| 上下文压缩 | `data/evals/context/context.db` | 保留 v3 的 60 题 × 长短两种上下文 × 原文与压缩两种输入，共 240 次。汇总和复核报告见同级 `reports/`。 |
-| 记忆题库 | `data/evals/memory/datasets/` | 三版记忆行为题和三版日常记忆题，包含参考答案或判断标准。以后重新测评的结果写入 `data/evals/memory/runs/`。 |
-
-在仓库根目录执行 `python scripts/serve_golden_dashboard.py`，打开 http://127.0.0.1:8765 查看压缩实验和单题详情。看板只展示已经运行过的实验，记忆题库直接查看 JSON。
-
-<details>
-<summary>要看评测代码时，按问题选入口</summary>
-
-| 想知道什么 | 运行实验的代码 | 读取结果的代码 |
-| --- | --- | --- |
-| 同一批题换一种上下文设置，回答和用量怎样变化？ | [黄金题库对照实验](scripts/run_golden_ablation.py) | [配对质量与用量报告](scripts/report_golden_ablation.py) |
-| 上次会话提炼的经验卡片能否帮到下次答题？ | [跨会话记忆实验](scripts/run_golden_memory.py) | [卡片实验报告](scripts/report_golden_memory.py) |
-| 连续处理日常任务时，助手如何使用和修正记忆？ | [日常记忆测评](scripts/run_daily_memory_eval.py) | [核对评分和卡片记录](scripts/daily_memory_reporting.py) |
-| 从测试渠道发一条消息，正式 Agent 实际走了哪些步骤？ | [正式链路探针](scripts/probe_real_agent.py) | [探针结果汇总](scripts/summarize_real_agent.py) |
-
-</details>
-
 ## 聊天记录和长期记忆怎么配合
 
 聊天记录回答「这段对话说过什么」，长期记忆回答「这次需要参考哪些以前的信息」。默认数据库是 `data/agent.db`。关闭长期记忆后，历史对话仍会保存，重启后可以继续聊。
@@ -138,12 +111,11 @@ flowchart TD
 
 [main.py](main.py) 转到 [agent/main.py](agent/main.py) 读取参数。[build_runtime](agent/core/runtime.py) 把模型、工具、记忆、存储和网关接起来，`AgentRuntime.start()` 再启动后台任务。显式命令行开关优先于 `--config` 的 JSON，未指定的值使用默认配置。
 
-下面的命令在仓库根目录执行。使用 Python 3.11 和 Node.js 24。已有虚拟环境可以跳过第一行。
+下面的命令在仓库根目录执行。使用 Python 3.11。已有虚拟环境可以跳过第一行。
 
 ```powershell
 py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
-npm.cmd --prefix frontier ci
 ```
 
 离线测试可以直接运行。要体验真实聊天，把 [.env.example](.env.example) 复制为 `.env` 并填入模型配置。启动时也会检查已配置的消息平台和定时任务。
@@ -152,23 +124,15 @@ npm.cmd --prefix frontier ci
 # 终端聊天
 .\.venv\Scripts\python.exe main.py --cli
 
-# 网页聊天，分别在两个终端启动后端和前端
+# HTTP API 服务（默认监听 127.0.0.1:8000）
 .\.venv\Scripts\python.exe main.py
-npm.cmd --prefix frontier run dev
 ```
-
-开发时打开 `http://localhost:5173`。[Vite](frontier/vite.config.ts) 把 `/api` 请求转到后端，默认端口为 8000。修改端口时同步检查 [前端连接配置](frontier/src/types/config.ts)。
 
 ```powershell
-# 后端测试、前端测试、前端类型检查与构建
+# 运行全量后端测试
 .\.venv\Scripts\python.exe -m pytest -q
-npm.cmd --prefix frontier test
-npm.cmd --prefix frontier run build
 ```
 
-## 从 PR 到生产部署
+## PR 与 CI 检查
 
-1. 向 `main` 提交 PR 后，[EthBot CI](.github/workflows/ci.yml) 并行运行 Python 测试和 Frontier 测试与构建。两项检查通过后，由仓库所有者复核并手动合并。分支与审查规则见 [AGENTS.md](AGENTS.md)。
-2. 推送到 `main` 会触发 [Deploy EthBot](.github/workflows/deploy.yml)。工作流也支持手动运行，只有 `main` 可以执行生产部署。重新测试、构建通过后，用 SSH 和 rsync 将后端与前端构建产物同步到 `/opt/ethbot`，保留服务器上的 `.env`、`data/` 和 `.venv/`。同步使用 `--delete`，同步范围内仅在服务器存在的文件会被删除。
-3. 部署需要 Actions Secrets `SSH_HOST`、`SSH_PRIVATE_KEY` 和 `SSH_KNOWN_HOSTS`。可选的 `SSH_USER`、`SSH_PORT` 默认分别为 `root`、`22`。部署账号需能管理系统用户和 systemd 服务。脚本按依赖变化更新虚拟环境，重启 [ethbot.service](deploy/ethbot.service)，后端进程以 `ethbot` 用户运行。
-4. 在对应提交的 Actions 记录里查看部署作业。脚本检查服务处于活动状态，并从服务器本机请求 `http://127.0.0.1:8000/api/status`，收到 `200` 或 `401` 即通过。公网访问、模型回答和消息平台回送需要另外验证。
+向 `main` 提交 PR 后，[EthBot CI](.github/workflows/ci.yml) 运行 `Python tests`。检查通过后，由仓库所有者复核并手动合并。分支与审查规则见 [AGENTS.md](AGENTS.md)。

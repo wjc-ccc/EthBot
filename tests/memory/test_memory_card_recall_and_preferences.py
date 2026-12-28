@@ -19,8 +19,35 @@ from agent.types.memory.context_loader import MemoryContextConfig
 from agent.types.memory.items import CardSourceRefItem, UserMemoryItem, make_slot_key
 from agent.types.memory.scope import IdentityScope
 from agent.types.model import ModelResponse, ToolCallRequest
-from scripts.golden_memory_runtime import rank_case_cards
 from tests.agent_fakes import make_agent
+
+
+def _rank_case_cards(
+    storage: RuntimeStorage,
+    scope: IdentityScope,
+    question: str,
+    as_of_ms: int,
+) -> tuple[UserMemoryItem, ...]:
+    """复用生产四类卡片召回、常驻去重与排序，只返回正相关 active 卡。"""
+    retriever = MemoryRetriever(
+        storage.db, now_ms=lambda: as_of_ms, memory_jobs=storage.memory_jobs
+    )
+    ranked: list[UserMemoryItem] = []
+    seen: set[str] = set()
+    for hit in retriever.recall(scope, question, limit=10_000):
+        identity = hit.card_id or hit.reference.partition(":")[2]
+        if identity in seen or hit.score <= 0:
+            continue
+        card = storage.memory.get(identity)
+        if card is None or card.scope_key != scope.storage_key:
+            raise ValueError("检索卡片在冻结前发生变化或越过用户范围")
+        if card.revision != hit.revision:
+            raise ValueError("检索卡片版本在冻结前发生变化")
+        seen.add(identity)
+        if card.status is not UserCardStatus.ACTIVE:
+            continue
+        ranked.append(card)
+    return tuple(ranked)
 
 
 def _card(
@@ -434,8 +461,8 @@ def test_experience_weight_and_exposure_isolation_and_trace_accounting(tmp_path)
     assert f"card:{fact.card_id}" in refs
     assert f"card:{exp.card_id}" in refs
 
-    # 检查 golden_memory_runtime.rank_case_cards 与生产 recall 同路径一致
-    ranked = rank_case_cards(storage, scope, "Helios pytest 虚拟环境", int(base_time.timestamp() * 1000))
+    # 检查基于 as_of_ms 的 active 卡片排序与生产 recall 同路径一致，且排除常驻偏好卡
+    ranked = _rank_case_cards(storage, scope, "Helios pytest 虚拟环境", int(base_time.timestamp() * 1000))
     prod_hits = retriever.recall(scope, "Helios pytest 虚拟环境", limit=10)
     assert [item.card_id for item in ranked] == [hit.card_id for hit in prod_hits]
     assert pref.card_id not in [item.card_id for item in ranked]

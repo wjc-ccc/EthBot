@@ -43,3 +43,10 @@ Thumbs.db
 /docs/resume/
 /interview_prep/
 *.pdf
+
+# Local-only frontend, deployment, experiments & offline eval (not tracked in repo)
+/frontier/
+/deploy/
+/frontend/
+/scripts/
+/agent/types/eval/
