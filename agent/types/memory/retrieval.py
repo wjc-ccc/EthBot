@@ -113,6 +113,11 @@ class MemoryRetrievalConfig(PolicyConfig):
     graph_ppr_weight: float = 0.22
     graph_max_seeds: PositiveInt = 10
     graph_max_added: PositiveInt = 8
+    reranker_enabled: bool = True
+    reranker_min_candidates: PositiveInt = 6
+    reranker_max_candidates: PositiveInt = 28
+    reranker_max_selected: PositiveInt = 14
+    reranker_max_tokens: PositiveInt = 240
     query_embedding_timeout_seconds: PositiveFloat = 15.0
     result_title_chars: PositiveInt = 120
     keyword_chars: PositiveInt = 80

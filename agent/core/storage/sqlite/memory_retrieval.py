@@ -39,7 +39,7 @@ class MemoryRetriever:
                  now_ms: Callable[[], int] | None = None,
                  experience_config: MemoryExperienceConfig | None = None, memory_jobs=None,
                  config: MemoryRetrievalConfig | None = None, context_config: MemoryContextConfig | None = None,
-                 embedding=None) -> None:
+                 embedding=None, reranker=None) -> None:
         from collections import OrderedDict
         import threading
 
@@ -48,6 +48,7 @@ class MemoryRetriever:
         self._index = MemoryBM25(config=self.config)
         self._episode_index = EpisodeBM25(config=self.config)
         self._embedding = embedding
+        self._reranker = reranker
         self._query_vec_cache: OrderedDict[tuple[str, str], tuple[float, ...]] = OrderedDict()
         self._query_vec_lock = threading.Lock()
         self.db = database
@@ -289,6 +290,8 @@ class MemoryRetriever:
         query: str,
         *,
         external_ppr_scores: dict[str, float] | None = None,
+        ppr_weight_multiplier: float = 1.0,
+        preference_boost: float = 1.0,
     ) -> tuple[list[tuple[UserMemoryItem, dict]], int, int]:
         """Apply HippoRAG 2 1-hop entity-bridge PPR boosts & promotions strictly inside Stage-2 allowed cards."""
         if not self.config.graph_expansion_enabled or not hybrid_ranked:
@@ -320,15 +323,17 @@ class MemoryRetriever:
         max_l1_score = max((meta["score"] for _, meta in hybrid_ranked), default=0.0)
         if max_l1_score <= 0.0:
             return hybrid_ranked, 0, 0
-        boost_scale = self.config.graph_ppr_weight * max_l1_score
+        boost_scale = self.config.graph_ppr_weight * ppr_weight_multiplier * max_l1_score
 
         updated_map: dict[str, tuple[UserMemoryItem, dict]] = {}
         for card, meta in hybrid_ranked:
             ppr_val = float(ppr_scores.get(f"card:{card.card_id}", 0.0))
             new_meta = dict(meta)
             new_meta["ppr_score"] = round(ppr_val, 4)
-            if ppr_val > 0.0:
-                new_meta["score"] = float(meta["score"]) + boost_scale * ppr_val
+            score = float(meta["score"]) + (boost_scale * ppr_val if ppr_val > 0.0 else 0.0)
+            if preference_boost != 1.0 and card.kind in (UserCardKind.STABLE_PREFERENCE, UserCardKind.PROFILE):
+                score *= preference_boost
+            new_meta["score"] = score
             updated_map[card.card_id] = (card, new_meta)
 
         # Promote newly discovered 1-hop entity-bridged cards (strictly inside Stage-2 allowed!)
@@ -704,30 +709,24 @@ class MemoryRetriever:
         pre_rerank.sort(key=lambda row: (-row[1], -row[0].occurred_at, row[0].episode_id))
         return pre_rerank, raw_vec_scores
 
-    def _finalize_episode_recall(
+    def _score_episode_stage6_candidates(
         self,
         episodes,
         pre_rerank: list[tuple],
         raw_vec_scores: dict[str, float],
         query: str,
         *,
-        limit: int,
-        max_chars: int,
         covered_message_ids: Iterable[str] = (),
         ppr_scores: dict[str, float] | None = None,
-        stage6_mode: str = "hipporag2_ppr_entity_bridge",
-        extra_stage6: dict | None = None,
-    ) -> tuple[tuple[MemorySearchHit, ...], list[dict], dict]:
-        if not pre_rerank and not ppr_scores:
-            return (), [], {"enabled": True, "mode": stage6_mode, "input_candidates": 0, "output_candidates": 0, "rerank_changes": 0}
-
+        ppr_weight_multiplier: float = 1.0,
+        recognition_scores: dict[str, float] | None = None,
+    ) -> tuple[list[tuple], int, int]:
         pre_order = [row[0].episode_id for row in pre_rerank]
         covered = set(covered_message_ids)
         by_id = {ep.episode_id: ep for ep in episodes}
 
-        # Apply HippoRAG 2 1-hop entity-bridge PPR boost & promotions for L0 episodes
         max_ep_score = max((row[1] for row in pre_rerank), default=0.0)
-        ppr_scale = (self.config.graph_ppr_weight * max_ep_score) if max_ep_score > 0.0 else 0.0
+        ppr_scale = (self.config.graph_ppr_weight * ppr_weight_multiplier * max_ep_score) if max_ep_score > 0.0 else 0.0
         working = list(pre_rerank)
         existing_ep_ids = {row[0].episode_id for row in working}
         ppr_expanded_l0 = 0
@@ -749,7 +748,6 @@ class MemoryRetriever:
                 working.append((ep, ppr_scale * val, None, 0.0, None, raw_vec_scores.get(ep.episode_id), "graph_bridge"))
                 ppr_expanded_l0 += 1
 
-        # Stage 6: HippoRAG 2 PPR boost + entity-affinity + temporal/change alignment + provenance dedup
         query_entities = tuple(
             dict.fromkeys(
                 tok
@@ -764,7 +762,6 @@ class MemoryRetriever:
             re.IGNORECASE,
         )
         query_wants_change = bool(_change_cue_re.search(query))
-        ep_order_map = {ep.episode_id: idx for idx, ep in enumerate(episodes, 1)}
         reranked = []
         for ep, base_score, b_rank, b_score, v_rank, v_score, mode in working:
             in_l1 = ep.user_message_id in covered
@@ -780,10 +777,44 @@ class MemoryRetriever:
             ppr_val = float(ppr_scores.get(f"ep:{ep.episode_id}", 0.0)) if ppr_scores else 0.0
             boosted_base = base_score + (ppr_scale * ppr_val if (mode != "graph_bridge" and ppr_val > 0.0) else 0.0)
             final_score = boosted_base * factor
+            if recognition_scores and ep.episode_id in recognition_scores:
+                final_score = float(recognition_scores[ep.episode_id])
             reranked.append((ep, final_score, base_score, b_rank, b_score, v_rank, v_score, mode, in_l1, ppr_val))
         reranked.sort(key=lambda row: (-row[1], -row[0].occurred_at, row[0].episode_id))
         post_order = [row[0].episode_id for row in reranked[: len(pre_order)]]
         rerank_changes = sum(1 for a, b in zip(pre_order, post_order) if a != b) + ppr_expanded_l0
+        return reranked, ppr_expanded_l0, rerank_changes
+
+    def _finalize_episode_recall(
+        self,
+        episodes,
+        pre_rerank: list[tuple],
+        raw_vec_scores: dict[str, float],
+        query: str,
+        *,
+        limit: int,
+        max_chars: int,
+        covered_message_ids: Iterable[str] = (),
+        ppr_scores: dict[str, float] | None = None,
+        ppr_weight_multiplier: float = 1.0,
+        recognition_scores: dict[str, float] | None = None,
+        stage6_mode: str = "hipporag2_ppr_entity_bridge",
+        extra_stage6: dict | None = None,
+    ) -> tuple[tuple[MemorySearchHit, ...], list[dict], dict]:
+        if not pre_rerank and not ppr_scores:
+            return (), [], {"enabled": True, "mode": stage6_mode, "input_candidates": 0, "output_candidates": 0, "rerank_changes": 0}
+
+        reranked, ppr_expanded_l0, rerank_changes = self._score_episode_stage6_candidates(
+            episodes,
+            pre_rerank,
+            raw_vec_scores,
+            query,
+            covered_message_ids=covered_message_ids,
+            ppr_scores=ppr_scores,
+            ppr_weight_multiplier=ppr_weight_multiplier,
+            recognition_scores=recognition_scores,
+        )
+        ep_order_map = {ep.episode_id: idx for idx, ep in enumerate(episodes, 1)}
 
         query_terms = _terms(query, config=self.config)
         selected_pairs: list[tuple[int, int, MemorySearchHit]] = []
@@ -806,7 +837,8 @@ class MemoryRetriever:
                 selected = True
                 ep_seq = ep_order_map.get(ep.episode_id, 0)
                 base_reason = (
-                    "L0实体桥接图扩展" if mode == "graph_bridge"
+                    "L0识别重排精选" if (recognition_scores and ep.episode_id in recognition_scores)
+                    else "L0实体桥接图扩展" if mode == "graph_bridge"
                     else "L0原话混合检索" if mode == "hybrid"
                     else "L0原话语义向量匹配" if mode == "vector"
                     else "L0原话BM25匹配"
@@ -945,15 +977,19 @@ class MemoryRetriever:
         exclude_session_id: str | None = None,
         query_vector=_UNSET,
     ) -> tuple[tuple[MemorySearchHit, ...], list[dict], tuple[MemorySearchHit, ...], list[dict], tuple[str, ...], dict]:
-        """Unified L1+L0 recall with HippoRAG 2 joint Entity-Bridge 1-hop Local PPR expansion."""
+        """Unified L1+L0 recall with Stage 1 MemR3 intent routing, HippoRAG 2 PPR, and Stage 6 recognition reranker."""
+        from agent.core.memory.memory_intent import analyze_query_intent
+
         self._require_scope(scope)
         limit = self.context_config.experience_limit if limit is None else limit
         episode_limit = self.context_config.episode_limit if episode_limit is None else episode_limit
         episode_max_chars = self.context_config.episode_max_chars if episode_max_chars is None else episode_max_chars
         terms = _terms(query, config=self.config)
+        intent = analyze_query_intent(query)
         empty_s6 = {
             "enabled": True,
-            "mode": "hipporag2_ppr_entity_bridge",
+            "mode": "hipporag2_ppr_intent_fallback",
+            "query_intent": intent.primary_intent,
             "input_candidates": 0,
             "output_candidates": 0,
             "rerank_changes": 0,
@@ -989,7 +1025,7 @@ class MemoryRetriever:
             if episodes:
                 l0_pre, l0_raw_vec = self._rank_episodes_hybrid(episodes, query, query_vector=q_vec)
 
-        # Joint HippoRAG 2 Entity-Bridge 1-hop Local PPR across allowed L1 cards + L0 episodes
+        # Stage 6a: Joint HippoRAG 2 Entity-Bridge 1-hop Local PPR across allowed L1 cards + L0 episodes
         ppr_scores: dict[str, float] = {}
         bridge_entities: tuple[str, ...] = ()
         if self.config.graph_expansion_enabled and (l1_hybrid or l0_pre):
@@ -1021,8 +1057,122 @@ class MemoryRetriever:
         l1_rerank_changes = 0
         if l1_hybrid:
             l1_hybrid, l1_expanded, l1_rerank_changes = self._apply_l1_ppr_expansion(
-                allowed_l1, l1_hybrid, l1_raw_vec, query, external_ppr_scores=ppr_scores
+                allowed_l1,
+                l1_hybrid,
+                l1_raw_vec,
+                query,
+                external_ppr_scores=ppr_scores,
+                ppr_weight_multiplier=intent.ppr_weight_multiplier,
+                preference_boost=intent.preference_boost,
             )
+
+        # Pre-score L0 candidates with PPR so newly bridged episodes can enter the Stage 6 recognition pool
+        l0_stage6_preview: list[tuple] = []
+        if episode_limit > 0 and episode_max_chars > 0 and episodes and (l0_pre or ppr_scores):
+            l0_stage6_preview, _, _ = self._score_episode_stage6_candidates(
+                episodes,
+                l0_pre,
+                l0_raw_vec,
+                query,
+                ppr_scores=ppr_scores,
+                ppr_weight_multiplier=intent.ppr_weight_multiplier,
+            )
+
+        # Stage 6b: Optional Lightweight Recognition-Memory Reranker (MemR3 / HippoRAG 2) with deterministic fallback
+        stage6_mode = "hipporag2_ppr_intent_fallback"
+        recognition_ep_scores: dict[str, float] = {}
+        reranker_selected_count = 0
+        reranker_error = None
+        total_pool_size = len(l1_hybrid) + len(l0_stage6_preview)
+        if (
+            self._reranker is not None
+            and self.config.reranker_enabled
+            and total_pool_size >= self.config.reranker_min_candidates
+        ):
+            from agent.core.memory.memory_reranker import RerankCandidate
+            from .memory_digests import card_chronological_key, format_chronological_tag, message_chronology_map
+
+            with self.db.read() as conn:
+                msg_chrono = message_chronology_map(conn, scope.storage_key)
+            ep_order_map = {ep.episode_id: idx for idx, ep in enumerate(episodes, 1)}
+
+            pool: list[RerankCandidate] = []
+            for idx, (card, meta) in enumerate(l1_hybrid[: intent.l1_pool_limit], 1):
+                order, ts_ms, _ = card_chronological_key(card, msg_chrono)
+                tag = format_chronological_tag(order, ts_ms)
+                subj = card.payload.get("subject")
+                text = card_text(card)
+                if subj and subj not in {"user", "assistant"} and not _contains(text, subj):
+                    text = f"{subj}: {text}"
+                pool.append(
+                    RerankCandidate(
+                        slot_id=f"C{idx}",
+                        layer="L1",
+                        key=f"card:{card.card_id}",
+                        kind=card.kind.value,
+                        tag=tag,
+                        text=text,
+                        base_score=float(meta["score"]),
+                    )
+                )
+            for idx, row in enumerate(l0_stage6_preview[: intent.l0_pool_limit], 1):
+                ep = row[0]
+                ep_seq = ep_order_map.get(ep.episode_id, 0)
+                tag = f"#{ep_seq}" if ep_seq else ""
+                pool.append(
+                    RerankCandidate(
+                        slot_id=f"E{idx}",
+                        layer="L0",
+                        key=f"ep:{ep.episode_id}",
+                        kind="episode",
+                        tag=tag,
+                        text=ep.display_text,
+                        base_score=float(row[1]),
+                    )
+                )
+
+            rerank_res = self._reranker.rerank(
+                query,
+                pool,
+                intent=intent,
+                max_selected=self.config.reranker_max_selected,
+            )
+            reranker_error = rerank_res.error
+            if rerank_res.used_llm and rerank_res.ordered_keys:
+                stage6_mode = "hipporag2_ppr_recognition_rerank"
+                reranker_selected_count = len(rerank_res.ordered_keys)
+                max_l1_sc = max((float(m["score"]) for _, m in l1_hybrid), default=0.0)
+                max_l0_sc = max((float(r[1]) for r in l0_stage6_preview), default=0.0)
+                unified_max = max(max_l1_sc, max_l0_sc, 1e-4)
+
+                l1_pre_ids = [c.card_id for c, _ in l1_hybrid]
+                card_recog: dict[str, float] = {}
+                for pos, key in enumerate(rerank_res.ordered_keys, 1):
+                    recog_score = unified_max * max(1.05, 2.6 - 0.10 * (pos - 1))
+                    if key.startswith("card:"):
+                        card_recog[key[5:]] = recog_score
+                    elif key.startswith("ep:"):
+                        recognition_ep_scores[key[3:]] = recog_score
+
+                if card_recog and l1_hybrid:
+                    updated_l1 = []
+                    for card, meta in l1_hybrid:
+                        if card.card_id in card_recog:
+                            new_meta = dict(meta)
+                            new_meta["score"] = card_recog[card.card_id]
+                            updated_l1.append((card, new_meta))
+                        else:
+                            updated_l1.append((card, meta))
+                    updated_l1.sort(
+                        key=lambda pair: (
+                            -pair[1]["score"],
+                            -_timestamp(pair[0].updated_at),
+                            pair[0].card_id,
+                        )
+                    )
+                    l1_post_ids = [c.card_id for c, _ in updated_l1]
+                    l1_rerank_changes += sum(1 for a, b in zip(l1_pre_ids, l1_post_ids) if a != b)
+                    l1_hybrid = updated_l1
 
         l1_hits: tuple[MemorySearchHit, ...] = ()
         l1_candidates: list[dict] = []
@@ -1040,6 +1190,7 @@ class MemoryRetriever:
         l0_hits: tuple[MemorySearchHit, ...] = ()
         l0_candidates: list[dict] = []
         stage6_meta = dict(empty_s6)
+        stage6_meta["mode"] = stage6_mode
         if episode_limit > 0 and episode_max_chars > 0 and episodes and (l0_pre or ppr_scores):
             covered_msg_ids = tuple(
                 ref.partition(":")[2]
@@ -1056,10 +1207,15 @@ class MemoryRetriever:
                 max_chars=episode_max_chars,
                 covered_message_ids=covered_msg_ids,
                 ppr_scores=ppr_scores,
-                stage6_mode="hipporag2_ppr_entity_bridge",
+                ppr_weight_multiplier=intent.ppr_weight_multiplier,
+                recognition_scores=recognition_ep_scores or None,
+                stage6_mode=stage6_mode,
                 extra_stage6={
+                    "query_intent": intent.primary_intent,
                     "ppr_bridge_entities": list(bridge_entities),
                     "ppr_expanded_l1": l1_expanded,
+                    "reranker_selected": reranker_selected_count,
+                    "reranker_error": reranker_error,
                 },
             )
             stage6_meta["input_candidates"] = len(l1_hybrid) + len(l0_pre)
@@ -1070,9 +1226,12 @@ class MemoryRetriever:
                 input_candidates=len(l1_hybrid),
                 output_candidates=len(l1_hybrid),
                 rerank_changes=l1_rerank_changes,
+                query_intent=intent.primary_intent,
                 ppr_bridge_entities=list(bridge_entities),
                 ppr_expanded_l1=l1_expanded,
                 ppr_expanded_l0=0,
+                reranker_selected=reranker_selected_count,
+                reranker_error=reranker_error,
             )
 
         return l1_hits, l1_candidates, l0_hits, l0_candidates, terms, stage6_meta

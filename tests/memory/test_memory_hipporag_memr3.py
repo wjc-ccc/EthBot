@@ -302,3 +302,138 @@ def test_assistant_aware_l0_l2_consolidation_preserves_prior_suggestions(tmp_pat
     res = MemoryDigestConsolidator(storage, _Model(), min_cards=3).run_once(scope)
     assert res.updated == 1
     assert "Attachment Theory" in prompts_seen[0]
+
+
+def test_memr3_stage1_query_intent_classification():
+    from agent.core.memory.memory_intent import analyze_query_intent
+
+    i_list = analyze_query_intent("What activities has Melanie done with her family?")
+    assert i_list.primary_intent == "multi_hop_list"
+    assert i_list.ppr_weight_multiplier > 1.0
+    assert i_list.l1_pool_limit >= 18
+
+    i_evo = analyze_query_intent("Why did I discontinue my weekly newsletter?")
+    assert i_evo.primary_intent == "evolution_or_reason"
+    assert i_evo.has_change_or_reason_cue is True
+
+    i_rec = analyze_query_intent("Can you suggest a thought-provoking podcast for my commute?")
+    assert i_rec.primary_intent == "recommendation_or_ideation"
+    assert i_rec.preference_boost > 1.0
+
+    i_fact = analyze_query_intent("I attended a salsa dancing class recently.")
+    assert i_fact.primary_intent == "fact_recall"
+
+
+def test_stage6_recognition_memory_reranker_promotion_and_fallback(tmp_path):
+    from agent.core.memory.memory_reranker import MemoryRecognitionReranker
+    from agent.types.memory.retrieval import MemoryRetrievalConfig
+
+    storage = RuntimeStorage.open(
+        tmp_path / "rerank.db",
+        memory_schedule_config=MemoryScheduleConfig(automatic=False),
+    )
+    scope = IdentityScope(tenant_id="cli", user_id="u1")
+
+    # Populate 7 active cards + 2 episodes so pool >= reranker_min_candidates
+    cards = [
+        _card(
+            scope,
+            card_id=f"c-noise-{i}",
+            subject="Caroline",
+            attribute=f"adoption_note_{i}",
+            content=f"Caroline thought about adoption step {i} and felt excited about adoption.",
+            keywords=("Caroline", "adoption"),
+            source_msg=f"m-n-{i}",
+        )
+        for i in range(1, 7)
+    ]
+    c_target = _card(
+        scope,
+        card_id="c-book",
+        subject="Caroline",
+        attribute="book_note",
+        content="Caroline mentioned reading a book about adoption journeys.",
+        keywords=("Caroline", "adoption", "book"),
+        source_msg="m-u-t1",
+    )
+    with storage.db.write() as conn:
+        for c in (*cards, c_target):
+            put_user_memory(conn, c)
+
+    _commit_turn(
+        storage,
+        scope,
+        "s1",
+        "t1",
+        "Caroline: Do your research, find an adoption agency or lawyer, gather documents, and prepare emotionally.",
+        ts_ms=1_700_000_001_000,
+    )
+    _commit_turn(
+        storage,
+        scope,
+        "s1",
+        "t2",
+        "Caroline: I am so happy to start adoption soon!",
+        ts_ms=1_700_000_002_000,
+    )
+
+    class _MockRerankModel:
+        def chat(self, messages, **kwargs):
+            prompt = messages[-1]["content"]
+            # Pick the E* episode (#1) that contains "agency or lawyer" + C* card (#2) with "book"
+            ep_ids = []
+            card_ids = []
+            for line in prompt.splitlines():
+                if line.startswith("[E") and "agency or lawyer" in line:
+                    ep_ids.append(line.split("]", 1)[0][1:])
+                elif line.startswith("[C") and "book" in line:
+                    card_ids.append(line.split("]", 1)[0][1:])
+            # Include a bogus ID to verify strict grounding drops invented IDs
+            chosen = [*ep_ids, *card_ids, "C999"]
+            return SimpleNamespace(text='```json\n{"selected": ' + str(chosen).replace("'", '"') + "}\n```")
+
+    reranker = MemoryRecognitionReranker(_MockRerankModel())
+    retriever = MemoryRetriever(
+        storage.db,
+        memory_jobs=storage.memory_jobs,
+        config=MemoryRetrievalConfig(reranker_min_candidates=4),
+        reranker=reranker,
+    )
+    l1_hits, l1_cands, l0_hits, l0_cands, _, s6 = retriever.recall_hierarchical(
+        scope,
+        "What advice does Caroline give for getting started with adoption?",
+        limit=4,
+        episode_limit=2,
+        exclude_session_id="s-now",
+    )
+    assert s6["mode"] == "hipporag2_ppr_recognition_rerank"
+    assert s6["reranker_selected"] == 2
+    assert l1_hits[0].card_id == "c-book"
+    assert l0_hits[0].reference == "message:m-u-t1"
+    # Verify unified score puts the reranker's #1 pick (E* episode) at the very top overall
+    top_l0 = next(c for c in l0_cands if c["user_message_id"] == "m-u-t1")
+    top_l1 = next(c for c in l1_cands if c["card_id"] == "c-book")
+    assert top_l0["score"] > top_l1["score"]
+
+    # Verify graceful fallback when reranker LLM raises an error
+    class _FailingModel:
+        def chat(self, messages, **kwargs):
+            raise RuntimeError("reranker timeout")
+
+    fallback_retriever = MemoryRetriever(
+        storage.db,
+        memory_jobs=storage.memory_jobs,
+        config=MemoryRetrievalConfig(reranker_min_candidates=4),
+        reranker=MemoryRecognitionReranker(_FailingModel()),
+    )
+    fb_l1, _, fb_l0, _, _, fb_s6 = fallback_retriever.recall_hierarchical(
+        scope,
+        "What advice does Caroline give for getting started with adoption?",
+        limit=4,
+        episode_limit=2,
+        exclude_session_id="s-now",
+    )
+    assert fb_s6["mode"] == "hipporag2_ppr_intent_fallback"
+    assert "RuntimeError" in (fb_s6["reranker_error"] or "")
+    assert len(fb_l1) > 0 and len(fb_l0) > 0
+
