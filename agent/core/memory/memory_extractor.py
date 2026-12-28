@@ -57,6 +57,7 @@ class MemoryExtractor:
         id_factory: Callable[[], str] | None = None,
         config: MemoryExtractionConfig | None = None,
         evidence_config=None, retrieval_config=None, prompt_config=None, validation_config=None,
+        embedding=None,
     ):
         self._model = model
         self._memory_store = memory_store
@@ -67,6 +68,7 @@ class MemoryExtractor:
         self.validation_config = validation_config or MemoryValidationConfig()
         self.evidence_config = evidence_config
         self.retrieval_config = retrieval_config
+        self._embedding = embedding
 
     def extract_batch(
         self, turns: tuple[TurnRecord, ...], sessions: tuple[Session, ...]
@@ -143,7 +145,8 @@ class MemoryExtractor:
             turns, sessions[0], self._memory_store, config=self.config
         )
         cards = _existing_card_views(
-            self._memory_store, scope_of(sessions[-1]), [s["user_text"] for s in sources], config=self.config, retrieval_config=self.retrieval_config
+            self._memory_store, scope_of(sessions[-1]), [s["user_text"] for s in sources],
+            config=self.config, retrieval_config=self.retrieval_config, embedding=self._embedding,
         )
         groups, cards = _prompt_groups(
             sources,
@@ -269,23 +272,15 @@ class MemoryExtractor:
         raw = getattr(response, "text", None)
         if raw is None and isinstance(response, dict):
             raw = response.get("text") or response.get("content")
-        try:
-            text = raw.strip() if isinstance(raw, str) else ""
-            if text.startswith("```json\n") and text.endswith("```"):
-                text = text[8:-3].strip()
-            elif text.startswith("```\n") and text.endswith("```"):
-                text = text[4:-3].strip()
-            body = json.loads(text)
-        except (ValueError, TypeError) as exc:
+        body = _parse_extraction_json(raw)
+        if body is None:
             calls[-1] = calls[-1].model_copy(update={"error": "invalid_json"})
             raise MemoryExtractionError(
                 "模型输出不是 JSON", model_calls=calls, raw_response=raw
-            ) from exc
+            )
         if (
             not isinstance(body, dict)
-            or set(body) != {"cards", "skipped"}
-            or not isinstance(body["cards"], list)
-            or not isinstance(body["skipped"], list)
+            or not (isinstance(body.get("cards"), list) or isinstance(body.get("skipped"), list))
         ):
             calls[-1] = calls[-1].model_copy(
                 update={"error": "invalid_extraction_contract"}
@@ -293,7 +288,16 @@ class MemoryExtractor:
             raise MemoryExtractionError(
                 "模型输出必须是 cards/skipped JSON 对象", model_calls=calls, raw_response=raw
             )
-        return body
+        cards_list = body.get("cards")
+        skipped_list = body.get("skipped")
+        if cards_list is not None and not isinstance(cards_list, list):
+            calls[-1] = calls[-1].model_copy(update={"error": "invalid_extraction_contract"})
+            raise MemoryExtractionError(
+                "模型输出必须是 cards/skipped JSON 对象", model_calls=calls, raw_response=raw
+            )
+        if skipped_list is not None and not isinstance(skipped_list, list):
+            skipped_list = []
+        return {"cards": list(cards_list or []), "skipped": list(skipped_list or [])}
 
 
 def _readonly_background(turns, session, memory_store, *, config: MemoryExtractionConfig):
@@ -421,10 +425,36 @@ def _source_fragments(source, config: MemoryExtractionConfig):
     return fragments
 
 
-def _existing_card_views(store, scope, user_texts, *, config=None, retrieval_config=None):
+def _parse_extraction_json(raw):
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 2 and lines[-1].strip() == "```":
+            text = "\n".join(lines[1:-1]).strip()
+    try:
+        return json.loads(text)
+    except (ValueError, TypeError):
+        pass
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        candidate = text[start : end + 1]
+        try:
+            return json.loads(candidate)
+        except (ValueError, TypeError):
+            pass
+    return None
+
+
+def _existing_card_views(store, scope, user_texts, *, config=None, retrieval_config=None, embedding=None):
     config = config or MemoryExtractionConfig()
-    """只向提取器提供同身份的少量相关旧卡，真实 ID 不进入模型输入。"""
+    """只向提取器提供同身份的少量相关旧卡（BM25 + 可选缓存向量混合查重），真实 ID 不进入模型输入。"""
     from .memory_bm25 import MemoryBM25
+    from .memory_embedding import cached_embedding, cosine_similarity
 
     cards = []
     while len(cards) < config.card_scan_limit:
@@ -432,16 +462,61 @@ def _existing_card_views(store, scope, user_texts, *, config=None, retrieval_con
         cards.extend(page)
         if not page:
             break
-    query = "\n".join(user_texts)
-    ranked = MemoryBM25(config=retrieval_config).rank(cards, query)
-    selected = [card for card, _ in ranked[:config.related_card_limit]]
+    if not cards:
+        return []
+    query = "\n".join(user_texts).strip()
+    bm25_ranked = MemoryBM25(config=retrieval_config).rank(cards, query) if query else []
+    bm25_ranks = {card.card_id: idx for idx, (card, _) in enumerate(bm25_ranked, 1)}
+
+    vec_ranks: dict[str, int] = {}
+    if embedding is not None and query:
+        model_name = getattr(embedding, "model", None)
+        cached = [
+            (card, vec)
+            for card in cards
+            if model_name and (vec := cached_embedding(card, model_name)) is not None
+        ]
+        if cached:
+            try:
+                q_vecs = embedding.embed_batch([query[:1500]])
+                if q_vecs:
+                    q_vec = q_vecs[0]
+                    q_dim = len(q_vec)
+                    scored = [
+                        (card, cosine_similarity(q_vec, vec))
+                        for card, vec in cached
+                        if len(vec) == q_dim
+                    ]
+                    scored = [pair for pair in scored if pair[1] >= 0.28]
+                    scored.sort(key=lambda pair: (-pair[1], pair[0].card_id))
+                    vec_ranks = {card.card_id: idx for idx, (card, _) in enumerate(scored, 1)}
+            except Exception:
+                vec_ranks = {}
+
+    if vec_ranks:
+        by_id = {c.card_id: c for c in cards}
+        rrf_k = 60
+        fused = []
+        for cid in set(bm25_ranks) | set(vec_ranks):
+            s = (
+                (1.0 / (rrf_k + bm25_ranks[cid]) if cid in bm25_ranks else 0.0)
+                + (1.2 / (rrf_k + vec_ranks[cid]) if cid in vec_ranks else 0.0)
+            )
+            fused.append((by_id[cid], s))
+        fused.sort(key=lambda pair: (-pair[1], pair[0].card_id))
+        selected = [card for card, _ in fused[:config.related_card_limit]]
+    else:
+        selected = [card for card, _ in bm25_ranked[:config.related_card_limit]]
+
+    selected_ids = {c.card_id for c in selected}
     for card in cards:
         if (
             card.kind in _STABLE_KINDS
-            and card not in selected
+            and card.card_id not in selected_ids
             and len(selected) < config.related_card_limit
         ):
             selected.append(card)
+            selected_ids.add(card.card_id)
     return [
         dict(
             card_id=card.card_id,
@@ -453,3 +528,4 @@ def _existing_card_views(store, scope, user_texts, *, config=None, retrieval_con
         )
         for index, card in enumerate(selected, 1)
     ]
+

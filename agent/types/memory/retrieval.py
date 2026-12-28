@@ -60,7 +60,26 @@ class MemoryRetrievalConfig(PolicyConfig):
             "如何",
         }
     )
-    stop_terms: frozenset[str] = frozenset(("项目", "之前", "请问", "一下", "怎么", "如何", "进行", "处理"))
+    stop_terms: frozenset[str] = frozenset(
+        (
+            "项目", "之前", "请问", "一下", "怎么", "如何", "进行", "处理",
+            "a", "an", "the", "and", "or", "but", "if", "so", "as", "at", "by", "for",
+            "from", "in", "into", "of", "on", "onto", "to", "with", "about", "over",
+            "under", "between", "through", "is", "am", "are", "was", "were", "be",
+            "been", "being", "have", "has", "had", "do", "does", "did", "doing",
+            "will", "would", "shall", "should", "can", "could", "may", "might", "must",
+            "i", "me", "my", "myself", "we", "our", "ours", "us", "you", "your", "yours",
+            "he", "him", "his", "she", "her", "hers", "it", "its", "they", "them", "their",
+            "this", "that", "these", "those", "there", "here", "what", "which", "who",
+            "whom", "whose", "where", "when", "why", "how", "not", "no", "nor", "very",
+            "too", "just", "also", "only", "own", "same", "than", "then", "some", "any",
+            "each", "few", "more", "most", "other", "such", "both", "all", "either",
+            "neither", "because", "while", "until", "up", "out", "off", "down",
+            "i'm", "i've", "i'd", "i'll", "don't", "doesn't", "didn't", "won't",
+            "wouldn't", "couldn't", "shouldn't", "can't", "it's", "that's", "what's",
+            "there's", "let's", "get", "got", "make", "made",
+        )
+    )
     non_ascii_min_chars: PositiveInt = 2
     specific_ascii_min_chars: PositiveInt = 3
     tokenizer_hmm: bool = False
@@ -83,8 +102,11 @@ class MemoryRetrievalConfig(PolicyConfig):
     bm25_keyword_weight: PositiveFloat = 2.0
     bm25_body_weight: PositiveFloat = 1.0
     rrf_k: PositiveInt = 60
-    rrf_candidate_limit: PositiveInt = 10
-    vector_min_similarity: float = 0.45
+    rrf_candidate_limit: PositiveInt = 25
+    vector_min_similarity: float = 0.28
+    episode_vector_min_similarity: float = 0.30
+    episode_limit: NonNegativeInt = 6
+    episode_max_chars: PositiveInt = 3200
     query_embedding_timeout_seconds: PositiveFloat = 3.0
     result_title_chars: PositiveInt = 120
     keyword_chars: PositiveInt = 80
@@ -96,10 +118,12 @@ class MemoryRetrievalConfig(PolicyConfig):
     def _validate_vector_threshold(self) -> "MemoryRetrievalConfig":
         import math
 
-        if (
-            isinstance(self.vector_min_similarity, bool)
-            or not math.isfinite(self.vector_min_similarity)
-            or not -1.0 <= self.vector_min_similarity <= 1.0
-        ):
-            raise ValueError("vector_min_similarity 必须是 [-1, 1] 之间的有限实数")
+        for field_name in ("vector_min_similarity", "episode_vector_min_similarity"):
+            val = getattr(self, field_name)
+            if (
+                isinstance(val, bool)
+                or not math.isfinite(val)
+                or not -1.0 <= val <= 1.0
+            ):
+                raise ValueError(f"{field_name} 必须是 [-1, 1] 之间的有限实数")
         return self

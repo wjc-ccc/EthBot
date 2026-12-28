@@ -20,7 +20,7 @@ from agent.types.memory.experience import MemoryExperienceConfig
 from agent.core.storage.sqlite.markdown_documents import MarkdownDocuments
 from agent.core.memory.retrieval_terms import _normal, _terms, _contains, _specific_keyword, _timestamp, _excerpt, _allowed_document_scopes, _evidence_refs
 from agent.core.memory.retrieval_terms import _entity_match
-from agent.core.memory.memory_bm25 import MemoryBM25
+from agent.core.memory.memory_bm25 import EpisodeBM25, MemoryBM25, _card_subject_allowed
 from agent.types.memory.retrieval import MemoryRetrievalConfig
 from .memory_jobs import SqliteMemoryJobs
 from .document_registry import DOCUMENT_TYPES, DOCUMENT_LAYERS
@@ -40,6 +40,7 @@ class MemoryRetriever:
         self.config = config or MemoryRetrievalConfig()
         self.context_config = context_config or MemoryContextConfig()
         self._index = MemoryBM25(config=self.config)
+        self._episode_index = EpisodeBM25(config=self.config)
         self._embedding = embedding
         self.db = database
         self._clock = now_ms
@@ -117,24 +118,38 @@ class MemoryRetriever:
                 "effective_limit": max(limit, 0),
                 "selected_ids": [hit.card_id for hit in hits], "candidates": candidates}
 
-    def recall_with_trace(self, scope, query, *, limit=None, exclude_card_ids=None):
+    def embed_query(self, query: str) -> tuple[float, ...] | None:
+        if self._embedding is None or not query.strip():
+            return None
+        try:
+            vectors = self._embedding.embed_batch([query])
+            if vectors:
+                return tuple(vectors[0])
+        except Exception:
+            logger.warning("在线查询向量计算失败，已平滑降级纯 BM25")
+        return None
+
+    def recall_with_trace(self, scope, query, *, limit=None, exclude_card_ids=None, query_vector=None):
         limit = self.context_config.experience_limit if limit is None else limit
-        hits, candidates = self._recall(scope, query, limit=limit, exclude_card_ids=exclude_card_ids)
+        hits, candidates = self._recall(
+            scope, query, limit=limit, exclude_card_ids=exclude_card_ids, query_vector=query_vector
+        )
         return hits, candidates, _terms(query, config=self.config)
 
-    def _rank_hybrid(self, cards, query: str, *, candidate_limit: int | None = None) -> tuple[list[tuple[UserMemoryItem, dict]], dict[str, float]]:
-        """共享 BM25 + Embedding RRF 混合排序；无合格向量或失败时平滑降级完整 BM25。"""
+    def _rank_hybrid(
+        self,
+        cards,
+        query: str,
+        *,
+        candidate_limit: int | None = None,
+        query_vector: tuple[float, ...] | None = None,
+    ) -> tuple[list[tuple[UserMemoryItem, dict]], dict[str, float]]:
+        """共享 BM25 + Embedding 加权 RRF 混合排序；无合格向量或失败时平滑降级完整 BM25。"""
         if not cards or not query.strip():
             return [], {}
         requested = {c.payload.get("subject") for c in cards if _entity_match(c, query)}
 
-        def _subject_allowed(card) -> bool:
-            if not requested:
-                return True
-            subject = card.payload.get("subject")
-            return not subject or subject in requested or subject in {"user", "assistant"}
-
-        allowed = [card for card in cards if _subject_allowed(card)]
+        allowed = [card for card in cards if _card_subject_allowed(card, requested)]
         if not allowed:
             return [], {}
 
@@ -155,25 +170,19 @@ class MemoryRetriever:
                 if model_name and (vector := cached_embedding(card, model_name)) is not None
             ]
             if cached:
-                query_vector = None
-                try:
-                    vectors = self._embedding.embed_batch([query])
-                    if vectors:
-                        query_vector = vectors[0]
-                except Exception:
-                    logger.warning("在线查询向量计算失败，已平滑降级纯 BM25")
-                if query_vector is not None:
-                    q_dim = len(query_vector)
+                q_vec = query_vector if query_vector is not None else self.embed_query(query)
+                if q_vec is not None:
+                    q_dim = len(q_vec)
                     vec_hits: list[tuple[UserMemoryItem, float]] = []
                     for card, vector in cached:
                         if len(vector) != q_dim:
                             continue
-                        sim = cosine_similarity(query_vector, vector)
+                        sim = cosine_similarity(q_vec, vector)
                         raw_vector_scores[card.card_id] = sim
                         if sim >= self.config.vector_min_similarity:
                             vec_hits.append((card, sim))
                     vec_hits.sort(
-                        key=lambda pair: (not _entity_match(pair[0], query), -pair[1], pair[0].card_id)
+                        key=lambda pair: (-(pair[1] * (1.08 if _entity_match(pair[0], query) else 1.0)), pair[0].card_id)
                     )
                     vec_top = vec_hits[:candidate_limit] if candidate_limit is not None else vec_hits
                     vec_map = {
@@ -195,9 +204,10 @@ class MemoryRetriever:
             vec_rank = vec_entry[0] if vec_entry else None
             vec_score = vec_entry[1] if vec_entry else raw_vector_scores.get(card_id)
             if use_rrf:
-                score = (1.0 / (rrf_k + bm25_rank) if bm25_rank is not None else 0.0) + (
-                    1.0 / (rrf_k + vec_rank) if vec_rank is not None else 0.0
-                )
+                rrf_bm25 = (0.85 / (rrf_k + bm25_rank)) if bm25_rank is not None else 0.0
+                rrf_vec = (1.35 / (rrf_k + vec_rank)) if vec_rank is not None else 0.0
+                cos_bonus = 0.015 * max(0.0, vec_score) if vec_score is not None else 0.0
+                score = rrf_bm25 + rrf_vec + cos_bonus
             else:
                 score = bm25_score
             if bm25_rank is not None and vec_rank is not None:
@@ -207,6 +217,8 @@ class MemoryRetriever:
             else:
                 mode = "bm25"
             matched_entity = _entity_match(card, query)
+            if matched_entity:
+                score *= 1.15
             ranked.append(
                 (
                     card,
@@ -223,7 +235,6 @@ class MemoryRetriever:
             )
         ranked.sort(
             key=lambda pair: (
-                not pair[1]["matched_entity"],
                 -pair[1]["score"],
                 -_timestamp(pair[0].updated_at),
                 pair[0].card_id,
@@ -239,7 +250,7 @@ class MemoryRetriever:
             return "语义向量项目匹配" if matched_entity else "语义向量匹配"
         return "BM25项目匹配" if matched_entity else "BM25关键词与正文匹配"
 
-    def _recall(self, scope, query, *, limit, exclude_card_ids=None):
+    def _recall(self, scope, query, *, limit, exclude_card_ids=None, query_vector=None):
         self._require_scope(scope)
         if not is_personal_scope(scope) or not query.strip() or limit <= 0:
             return (), []
@@ -253,7 +264,7 @@ class MemoryRetriever:
         query_terms = _terms(query, config=self.config)
         # 在数据库读事务外执行混合排序（含可选在线查询向量请求）
         hybrid_ranked, raw_vector_scores = self._rank_hybrid(
-            eligible, query, candidate_limit=self.config.rrf_candidate_limit
+            eligible, query, candidate_limit=self.config.rrf_candidate_limit, query_vector=query_vector
         )
         hybrid_by_id = {card.card_id: meta for card, meta in hybrid_ranked}
         rows = []
@@ -321,7 +332,6 @@ class MemoryRetriever:
                     rows.append((card, row))
         rows.sort(
             key=lambda pair: (
-                not pair[1]["matched_entity"],
                 -pair[1]["score"],
                 pair[0].used_count if pair[0].kind is UserCardKind.REUSABLE_EXPERIENCE else 0,
                 -_timestamp(pair[0].updated_at),
@@ -339,6 +349,260 @@ class MemoryRetriever:
             row["selected"] = True
             hits.append(self._card_hit(card, score=row["score"], query=query, content=content, reason=reason))
         return tuple(hits), sorted(explanations, key=lambda r: (r["rank"] is None, r["rank"] or 0, r["card_id"]))
+
+    def _load_episodes_readonly(self, scope: IdentityScope, *, exclude_session_id: str | None = None):
+        from .memory_episodes import MemoryEpisode, build_episode_texts, query_episodes
+
+        with self.db.read() as conn:
+            episodes = query_episodes(conn, scope.storage_key, exclude_session_id=exclude_session_id)
+            if episodes:
+                return episodes
+            # Read-only fallback for legacy DBs where turns exist before memory_episodes backfill
+            where = "WHERE s.scope_key=? AND t.status='completed'"
+            args: list[str] = [scope.storage_key]
+            if exclude_session_id:
+                where += " AND t.session_id<>?"
+                args.append(exclude_session_id)
+            turns = conn.execute(
+                "SELECT t.turn_id, t.session_id, t.user_message_id, t.started_at "
+                "FROM turns t JOIN sessions s ON s.session_id=t.session_id "
+                + where
+                + " ORDER BY t.finished_at ASC, t.turn_id ASC",
+                tuple(args),
+            ).fetchall()
+            if not turns:
+                return ()
+            built: list[MemoryEpisode] = []
+            for turn_id, session_id, user_message_id, started_at in turns:
+                msgs = conn.execute(
+                    "SELECT message_id, role, content_text, source_type, status, created_at "
+                    "FROM messages WHERE turn_id=? ORDER BY seq_id ASC",
+                    (turn_id,),
+                ).fetchall()
+                u_row = next(
+                    (
+                        r for r in msgs
+                        if r[0] == user_message_id
+                        and r[1] == "user"
+                        and r[3] != "system_injected"
+                        and r[4] != "failed"
+                    ),
+                    None,
+                )
+                if u_row is None or not (u_row[2] or "").strip():
+                    continue
+                a_rows = [
+                    r for r in msgs
+                    if r[1] == "assistant"
+                    and r[4] != "failed"
+                    and r[3] not in {"system_injected", "failed_turn_partial", "gateway_generated"}
+                    and (r[2] or "").strip()
+                ]
+                occ = int(u_row[5] or started_at or 0)
+                search_text, display_text = build_episode_texts(
+                    u_row[2] or "", [r[2] or "" for r in a_rows], occurred_at=occ
+                )
+                if not search_text:
+                    continue
+                built.append(
+                    MemoryEpisode(
+                        episode_id=turn_id,
+                        scope_key=scope.storage_key,
+                        session_id=session_id,
+                        turn_id=turn_id,
+                        user_message_id=u_row[0],
+                        source_message_ids=tuple([u_row[0], *(r[0] for r in a_rows)]),
+                        occurred_at=occ,
+                        search_text=search_text,
+                        display_text=display_text,
+                        embedding=None,
+                        updated_at=occ,
+                    )
+                )
+            return tuple(built)
+
+    def recall_episodes_with_trace(
+        self,
+        scope: IdentityScope,
+        query: str,
+        *,
+        limit: int | None = None,
+        max_chars: int | None = None,
+        exclude_session_id: str | None = None,
+        covered_message_ids: Iterable[str] = (),
+        query_vector: tuple[float, ...] | None = None,
+    ) -> tuple[tuple[MemorySearchHit, ...], list[dict], dict]:
+        """L0 verbatim episode hybrid retrieval (BM25 + dense embeddings) with Stage 6 dedup/budget packing."""
+        from .memory_episodes import cached_episode_embedding
+
+        self._require_scope(scope)
+        limit = self.context_config.episode_limit if limit is None else limit
+        max_chars = self.context_config.episode_max_chars if max_chars is None else max_chars
+        if not is_personal_scope(scope) or not query.strip() or limit <= 0 or max_chars <= 0:
+            return (), [], {"enabled": True, "mode": "l0_l1_provenance_dedup", "input_candidates": 0, "output_candidates": 0, "rerank_changes": 0}
+
+        episodes = self._load_episodes_readonly(scope, exclude_session_id=exclude_session_id)
+        if not episodes:
+            return (), [], {"enabled": True, "mode": "l0_l1_provenance_dedup", "input_candidates": 0, "output_candidates": 0, "rerank_changes": 0}
+
+        candidate_limit = self.config.rrf_candidate_limit
+        bm25_ranked = self._episode_index.rank(episodes, query)
+        bm25_top = bm25_ranked[:candidate_limit]
+        bm25_map: dict[str, tuple[int, float]] = {
+            ep.episode_id: (rank, float(score))
+            for rank, (ep, score) in enumerate(bm25_top, 1)
+        }
+
+        vec_map: dict[str, tuple[int, float]] = {}
+        raw_vec_scores: dict[str, float] = {}
+        if self._embedding is not None:
+            model_name = getattr(self._embedding, "model", None)
+            cached = [
+                (ep, vec)
+                for ep in episodes
+                if model_name and (vec := cached_episode_embedding(ep, model_name)) is not None
+            ]
+            if cached:
+                q_vec = query_vector if query_vector is not None else self.embed_query(query)
+                if q_vec is not None:
+                    q_dim = len(q_vec)
+                    vec_hits = []
+                    for ep, vec in cached:
+                        if len(vec) != q_dim:
+                            continue
+                        sim = cosine_similarity(q_vec, vec)
+                        raw_vec_scores[ep.episode_id] = sim
+                        if sim >= self.config.episode_vector_min_similarity:
+                            vec_hits.append((ep, sim))
+                    vec_hits.sort(key=lambda pair: (-pair[1], -pair[0].occurred_at, pair[0].episode_id))
+                    vec_top = vec_hits[:candidate_limit]
+                    vec_map = {
+                        ep.episode_id: (rank, float(sim))
+                        for rank, (ep, sim) in enumerate(vec_top, 1)
+                    }
+
+        by_id = {ep.episode_id: ep for ep in episodes}
+        merged_ids = set(bm25_map) | set(vec_map)
+        if not merged_ids:
+            return (), [], {"enabled": True, "mode": "l0_l1_provenance_dedup", "input_candidates": 0, "output_candidates": 0, "rerank_changes": 0}
+
+        use_rrf = bool(vec_map)
+        rrf_k = self.config.rrf_k
+        covered = set(covered_message_ids)
+        pre_rerank: list[tuple] = []
+        for ep_id in merged_ids:
+            ep = by_id[ep_id]
+            b_entry = bm25_map.get(ep_id)
+            v_entry = vec_map.get(ep_id)
+            b_rank = b_entry[0] if b_entry else None
+            b_score = b_entry[1] if b_entry else 0.0
+            v_rank = v_entry[0] if v_entry else None
+            v_score = v_entry[1] if v_entry else raw_vec_scores.get(ep_id)
+            if use_rrf:
+                rrf_b = (0.85 / (rrf_k + b_rank)) if b_rank is not None else 0.0
+                rrf_v = (1.35 / (rrf_k + v_rank)) if v_rank is not None else 0.0
+                cos_b = 0.015 * max(0.0, v_score) if v_score is not None else 0.0
+                base_score = rrf_b + rrf_v + cos_b
+            else:
+                base_score = b_score
+            if b_rank is not None and v_rank is not None:
+                mode = "hybrid"
+            elif v_rank is not None:
+                mode = "vector"
+            else:
+                mode = "bm25"
+            pre_rerank.append((ep, base_score, b_rank, b_score, v_rank, v_score, mode))
+
+        pre_rerank.sort(key=lambda row: (-row[1], -row[0].occurred_at, row[0].episode_id))
+        pre_order = [row[0].episode_id for row in pre_rerank]
+
+        # Stage 6: provenance-aware redundancy calibration (prefer complementary episodes while keeping verbatim dates/details)
+        reranked = []
+        for ep, base_score, b_rank, b_score, v_rank, v_score, mode in pre_rerank:
+            in_l1 = ep.user_message_id in covered
+            factor = 0.88 if in_l1 else 1.0
+            final_score = base_score * factor
+            reranked.append((ep, final_score, base_score, b_rank, b_score, v_rank, v_score, mode, in_l1))
+        reranked.sort(key=lambda row: (-row[1], -row[0].occurred_at, row[0].episode_id))
+        post_order = [row[0].episode_id for row in reranked]
+        rerank_changes = sum(1 for a, b in zip(pre_order, post_order) if a != b)
+
+        query_terms = _terms(query, config=self.config)
+        hits: list[MemorySearchHit] = []
+        candidates: list[dict] = []
+        seen_texts: set[str] = set()
+        used_chars = 0
+        for rank_idx, (ep, score, base_score, b_rank, b_score, v_rank, v_score, mode, in_l1) in enumerate(reranked, 1):
+            norm_disp = _normal(ep.display_text)
+            exclusion_reason = None
+            selected = False
+            if norm_disp in seen_texts:
+                exclusion_reason = "duplicate_episode"
+            elif len(hits) >= limit:
+                exclusion_reason = "limit"
+            elif used_chars + len(ep.display_text) + 64 > max_chars and hits:
+                exclusion_reason = "char_budget"
+            else:
+                seen_texts.add(norm_disp)
+                used_chars += len(ep.display_text) + 64
+                selected = True
+                reason = (
+                    "L0原话混合检索" if mode == "hybrid"
+                    else "L0原话语义向量匹配" if mode == "vector"
+                    else "L0原话BM25匹配"
+                )
+                hits.append(
+                    MemorySearchHit(
+                        reference="message:" + ep.user_message_id,
+                        source="history",
+                        title="历史对话原文",
+                        snippet=_excerpt(
+                            ep.display_text,
+                            query_terms,
+                            limit=self.config.snippet_chars,
+                            leading_chars=self.config.snippet_leading_chars,
+                        ),
+                        matched_keywords=tuple(t for t in query_terms if _contains(ep.search_text, t)),
+                        evidence_refs=tuple("message:" + mid for mid in ep.source_message_ids),
+                        score=float(score),
+                        created_at=ep.occurred_at / 1000.0,
+                        kind="episode",
+                        content=ep.display_text,
+                        match_reason=reason,
+                        card_id=None,
+                        revision=None,
+                    )
+                )
+            candidates.append(
+                dict(
+                    episode_id=ep.episode_id,
+                    source_ref="message:" + ep.user_message_id,
+                    user_message_id=ep.user_message_id,
+                    source_message_ids=list(ep.source_message_ids),
+                    kind="episode",
+                    base_score=base_score,
+                    bm25_score=b_score,
+                    bm25_rank=b_rank,
+                    vector_score=v_score,
+                    vector_rank=v_rank,
+                    retrieval_mode=mode,
+                    covered_by_l1=in_l1,
+                    score=score,
+                    rank=rank_idx,
+                    selected=selected,
+                    exclusion_reason=exclusion_reason,
+                )
+            )
+
+        stage6_meta = {
+            "enabled": True,
+            "mode": "l0_l1_provenance_dedup",
+            "input_candidates": len(pre_rerank),
+            "output_candidates": len(reranked),
+            "rerank_changes": rerank_changes,
+            "l0_selected": len(hits),
+        }
+        return tuple(hits), candidates, stage6_meta
 
 
     def search(self, scope: IdentityScope, query: str, *, source: str = "all",
@@ -386,14 +650,14 @@ class MemoryRetriever:
             self._trace_search(hits, (), offset, limit)
             return tuple(hits[max(offset, 0):max(offset, 0) + max(1, min(limit, self.config.max_search_limit))])
         terms = _terms(query, config=self.config)
-        if not terms and not (source in {"all", "card"} and self._embedding is not None and query):
+        if not terms and not (source in {"all", "card", "history"} and self._embedding is not None and query):
             return ()
         card_hits: list[MemorySearchHit] = []
         other_hits: list[MemorySearchHit] = []
         if source in {"all", "card"}:
             card_hits.extend(self._search_cards(scope, query, terms, kind))
-        if terms and source in {"all", "history"}:
-            other_hits.extend(self._search_messages(scope, terms))
+        if source in {"all", "history"} and (terms or (self._embedding is not None and query)):
+            other_hits.extend(self._search_messages(scope, terms, query=query))
         if terms and source in {"all", "raw"}:
             other_hits.extend(self._search_tools(scope, terms))
             other_hits.extend(self._search_documents(scope, terms))
@@ -594,28 +858,43 @@ class MemoryRetriever:
             evidence_refs=card_references(item),score=float(score),created_at=_timestamp(item.updated_at),kind=item.kind.value,
             content=content,match_reason=reason,card_id=item.card_id,revision=item.revision)
 
-    def _search_messages(self, scope, terms):
-        where = " OR ".join("instr(py_casefold(m.content_text),?)>0" for _ in terms)
-        with self.db.read() as conn:
-            rows = conn.execute(
-                "SELECT m.message_id,m.role,m.content_text,m.created_at FROM messages m "
-                "JOIN sessions s ON s.session_id=m.session_id WHERE s.scope_key=? "
-                "AND m.role IN ('user','assistant') AND (" + where + ")",
-                (scope.storage_key, *terms),
-            ).fetchall()
-        hits = []
-        for identity, role, content, created_at in rows:
-            matches = tuple(term for term in terms if _contains(content, term))
-            if not matches:
-                continue
-            hits.append(MemorySearchHit(
-                reference=f"message:{identity}", source="history",
-                title="用户消息" if role == "user" else "助手回复",
-                snippet=_excerpt(content, matches, limit=self.config.snippet_chars, leading_chars=self.config.snippet_leading_chars), read_offset=self._read_offset(content, matches), matched_keywords=matches, evidence_refs=(),
-                score=float(len(matches) * self.config.history_match_weight), created_at=created_at / 1000,
-                match_reason="对话原文命中",
-            ))
-        return hits
+    def _search_messages(self, scope, terms, *, query: str = ""):
+        hits_by_ref: dict[str, MemorySearchHit] = {}
+        search_query = query.strip() or " ".join(terms)
+        if search_query and is_personal_scope(scope):
+            ep_hits, _, _ = self.recall_episodes_with_trace(
+                scope,
+                search_query,
+                limit=self.config.max_search_limit,
+                max_chars=100_000,
+                exclude_session_id=None,
+            )
+            for hit in ep_hits:
+                hits_by_ref[hit.reference] = hit
+        if terms:
+            where = " OR ".join("instr(py_casefold(m.content_text),?)>0" for _ in terms)
+            with self.db.read() as conn:
+                rows = conn.execute(
+                    "SELECT m.message_id,m.role,m.content_text,m.created_at FROM messages m "
+                    "JOIN sessions s ON s.session_id=m.session_id WHERE s.scope_key=? "
+                    "AND m.role IN ('user','assistant') AND (" + where + ")",
+                    (scope.storage_key, *terms),
+                ).fetchall()
+            for identity, role, content, created_at in rows:
+                matches = tuple(term for term in terms if _contains(content, term))
+                if not matches:
+                    continue
+                ref = f"message:{identity}"
+                if ref in hits_by_ref:
+                    continue
+                hits_by_ref[ref] = MemorySearchHit(
+                    reference=ref, source="history",
+                    title="用户消息" if role == "user" else "助手回复",
+                    snippet=_excerpt(content, matches, limit=self.config.snippet_chars, leading_chars=self.config.snippet_leading_chars), read_offset=self._read_offset(content, matches), matched_keywords=matches, evidence_refs=(),
+                    score=float(len(matches) * self.config.history_match_weight), created_at=created_at / 1000,
+                    match_reason="对话原文命中",
+                )
+        return list(hits_by_ref.values())
 
     def _search_tools(self, scope, terms):
         pieces = ("c.error_text", "c.arguments_json", "c.result_json")

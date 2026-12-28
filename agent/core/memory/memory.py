@@ -81,6 +81,7 @@ class Memory:
             memory_model = None
         review = MemoryReviewConfig()
         maintenance = []
+        embedding = None
         if experience_config.enabled:
             from agent.core.provider import build_experience_judge
             from .memory_reflection import MemoryReflection
@@ -89,7 +90,6 @@ class Memory:
             if memory_model is not None:
                 storage.memory_jobs.activate_model(experience_model_key(memory_model))
             judge = build_experience_judge(experience_config)
-            embedding = None
             try:
                 embedding = build_embedding_from_env(config=experience_config)
             except MemoryEmbeddingError as exc:
@@ -99,7 +99,7 @@ class Memory:
             if embedding is not None:
                 maintenance.append(MemoryEmbeddingWorker(storage, embedding=embedding, config=experience_config))
 
-        extractor = MemoryExtractor(memory_model, storage.memory)
+        extractor = MemoryExtractor(memory_model, storage.memory, embedding=embedding)
         reviewer = MemoryBatchReviewer(extractor, validator=MemoryValidator())
         return MemoryReviewWorker(
             storage, reviewer, storage.review_committer, maintenance=maintenance, review_config=review,

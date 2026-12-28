@@ -28,27 +28,33 @@ class MemoryEmbeddingError(ValueError):
 
 
 def card_embedding_text(card) -> str:
-    """按卡片类别与 payload 生成可读向量文本，仅依赖 kind 与 payload，与缓存失效条件一致。"""
+    """按卡片类别与 payload 生成语言中性可读向量文本，仅依赖 kind/payload/keywords。"""
     from .experience_rendering import experience_content
 
     if card.kind is UserCardKind.REUSABLE_EXPERIENCE:
         lines = []
         subject = card.payload.get("subject")
         if subject:
-            lines.append(f"项目：{subject}")
+            lines.append(str(subject))
         lines.append(experience_content(card.payload))
         outcome_status = card.payload.get("outcome_status")
         if outcome_status:
-            lines.append(f"结果状态：{outcome_status}")
-        return "\n".join(lines)
-    return "\n".join(
-        (
-            f"类别：{card.kind.value}",
-            f"对象：{card.payload.get('subject', '')}",
-            f"属性：{card.payload.get('attribute', '')}",
-            f"内容：{card.payload.get('content', '')}",
-        )
-    )
+            lines.append(str(outcome_status))
+        if card.keywords:
+            lines.append(" ".join(card.keywords))
+        return "\n".join(line for line in lines if line)
+
+    subject = str(card.payload.get("subject") or "").strip()
+    attribute = str(card.payload.get("attribute") or "").replace("_", " ").strip()
+    content = str(card.payload.get("content") or "").strip()
+    parts = []
+    if subject and subject.casefold() not in {"user", "assistant"}:
+        parts.append(f"{subject} ({attribute}): {content}" if attribute else f"{subject}: {content}")
+    else:
+        parts.append(f"{attribute}: {content}" if attribute else content)
+    if card.keywords:
+        parts.append(" ".join(card.keywords))
+    return "\n".join(part for part in parts if part)
 
 
 def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:

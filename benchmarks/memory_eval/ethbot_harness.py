@@ -82,12 +82,17 @@ _INGESTION_SOURCE_FILES = (
     "agent/core/memory/memory_batch_reviewer.py",
     "agent/core/memory/memory_validator.py",
     "agent/core/memory/memory_draft_resolver.py",
+    "agent/core/memory/memory_claim_evidence.py",
     "agent/core/memory/memory_embedding.py",
     "agent/core/memory/memory_embedding_worker.py",
+    "agent/core/memory/commit.py",
+    "agent/core/storage/sqlite/memory_episodes.py",
     "agent/core/storage/sqlite/memory_review_committer.py",
+    "agent/core/storage/sqlite/schema.sql",
     "agent/types/prompt.py",
     "agent/types/memory/extractor.py",
     "agent/types/memory/validation.py",
+    "agent/types/memory/claim_evidence.py",
 )
 
 
@@ -243,6 +248,9 @@ def _open_ethbot_memory(
 
     if embedding_override is not None and not disable_embeddings:
         memory._retriever._embedding = embedding_override
+        extractor = getattr(getattr(memory._worker, "_reviewer", None), "_extractor", None)
+        if extractor is not None and hasattr(extractor, "_embedding"):
+            extractor._embedding = embedding_override
         maintenance = [
             step for step in memory._worker._maintenance
             if not isinstance(step, MemoryEmbeddingWorker)
@@ -254,7 +262,7 @@ def _open_ethbot_memory(
 
 
 def _drain_memory_workers(storage: RuntimeStorage, memory: Memory, *, scope: IdentityScope | None = None) -> dict[str, int]:
-    """Flush scheduler, drain ALL pending extraction jobs, and embed ALL active cards."""
+    """Flush scheduler, drain ALL pending extraction jobs, and embed ALL active cards & L0 episodes."""
     storage.review_scheduler.flush_all()
     extract_batches = 0
     for _ in range(256):
@@ -267,7 +275,7 @@ def _drain_memory_workers(storage: RuntimeStorage, memory: Memory, *, scope: Ide
     embedding_errors = 0
     for step in memory._worker._maintenance:
         if isinstance(step, MemoryEmbeddingWorker):
-            for _ in range(256):
+            for _ in range(512):
                 res = step.run_once(scope=scope)
                 embedded_total += res.embedded
                 embedding_errors += res.errors
@@ -440,6 +448,24 @@ def instrument_8stage_recall(
     recall_outputs = dict(recall_step.outputs) if recall_step is not None else {}
     terms = list(recall_outputs.get("terms") or _terms(query, config=memory._retriever.config))
     candidates: list[dict[str, Any]] = list(recall_outputs.get("candidates") or [])
+    episode_candidates: list[dict[str, Any]] = list(recall_outputs.get("episode_candidates") or [])
+    raw_stage6: dict[str, Any] = dict(recall_outputs.get("stage6") or {})
+
+    def _dia_from_msg_id(mid: str) -> tuple[str, ...]:
+        s = str(mid or "")
+        if s.startswith("message:"):
+            s = s[8:]
+        if s.startswith("dia:"):
+            return (s[4:],)
+        return ()
+
+    def _dia_from_ep_cand(cand: dict[str, Any]) -> tuple[str, ...]:
+        out: list[str] = []
+        for mid in (cand.get("user_message_id"), *(cand.get("source_message_ids") or ())):
+            for d in _dia_from_msg_id(str(mid or "")):
+                if d not in out:
+                    out.append(d)
+        return tuple(out)
 
     # Stage 1: Query Analysis
     temporal_cues = sorted({m.group(0).lower() for m in _TEMPORAL_CUE_RE.finditer(query)})
@@ -461,18 +487,12 @@ def instrument_8stage_recall(
     }
 
     # Stage 2: Scope & Entity/Subject Filter
+    from agent.core.memory.memory_bm25 import _card_subject_allowed
+
     pinned_ids = {e.card_id for e in snapshot.pinned_preferences if e.card_id}
     eligible_active = [c for c in active_cards if c.card_id not in pinned_ids]
-    if matched_subjects:
-        req_set = set(matched_subjects)
-        surviving = [
-            c for c in eligible_active
-            if not c.payload.get("subject")
-            or c.payload.get("subject") in req_set
-            or c.payload.get("subject") in {"user", "assistant"}
-        ]
-    else:
-        surviving = list(eligible_active)
+    req_set = set(matched_subjects)
+    surviving = [c for c in eligible_active if _card_subject_allowed(c, req_set)]
     stage2 = {
         "total_cards_in_scope": len(all_cards),
         "active_cards_in_scope": len(active_cards),
@@ -483,15 +503,32 @@ def instrument_8stage_recall(
         "excluded_by_subject_filter": len(eligible_active) - len(surviving),
     }
 
-    # Stage 3: BM25 Lexical Retrieval
+    # Stage 3: BM25 Lexical Retrieval (L1 + L0)
     bm25_hits = sorted(
         (c for c in candidates if c.get("bm25_rank") is not None),
         key=lambda c: int(c["bm25_rank"]),
     )
-    bm25_scores = [float(c["bm25_score"]) for c in bm25_hits]
-    bm25_evs = [card_dia_map.get(c["card_id"], ()) for c in bm25_hits]
+    ep_bm25_hits = sorted(
+        (c for c in episode_candidates if c.get("bm25_rank") is not None),
+        key=lambda c: int(c["bm25_rank"]),
+    )
+    bm25_scores = [float(c["bm25_score"]) for c in (*bm25_hits, *ep_bm25_hits)]
+    bm25_merged = sorted(
+        [
+            (float(c["bm25_score"]), card_dia_map.get(c["card_id"], ()))
+            for c in bm25_hits
+        ]
+        + [
+            (float(c["bm25_score"]), _dia_from_ep_cand(c))
+            for c in ep_bm25_hits
+        ],
+        key=lambda x: -x[0],
+    )
+    bm25_evs = [ev for _, ev in bm25_merged]
     stage3 = {
-        "bm25_candidate_count": len(bm25_hits),
+        "bm25_candidate_count": len(bm25_hits) + len(ep_bm25_hits),
+        "l1_bm25_candidate_count": len(bm25_hits),
+        "l0_bm25_candidate_count": len(ep_bm25_hits),
         "bm25_score_min": round(min(bm25_scores), 4) if bm25_scores else None,
         "bm25_score_max": round(max(bm25_scores), 4) if bm25_scores else None,
         "bm25_top5_card_ids": [c["card_id"] for c in bm25_hits[:5]],
@@ -499,7 +536,7 @@ def instrument_8stage_recall(
         "bm25_recall_at_10": recall_at_k(bm25_evs, gold_evidence_dia_ids, 10),
     }
 
-    # Stage 4: Vector Semantic Retrieval
+    # Stage 4: Vector Semantic Retrieval (L1 + L0)
     emb_client = memory._retriever._embedding
     emb_model = getattr(emb_client, "model", None) if emb_client is not None else None
     cached_vec_count = (
@@ -511,16 +548,31 @@ def instrument_8stage_recall(
         (c for c in candidates if c.get("vector_rank") is not None),
         key=lambda c: int(c["vector_rank"]),
     )
-    vec_scored = [float(c["vector_score"]) for c in candidates if c.get("vector_score") is not None]
+    ep_vec_hits = sorted(
+        (c for c in episode_candidates if c.get("vector_rank") is not None),
+        key=lambda c: int(c["vector_rank"]),
+    )
+    vec_scored = [
+        float(c["vector_score"])
+        for c in (*candidates, *episode_candidates)
+        if c.get("vector_score") is not None
+    ]
     below_thresh = sum(1 for c in candidates if c.get("exclusion_reason") == "vector_below_threshold")
-    vec_evs = [card_dia_map.get(c["card_id"], ()) for c in vec_hits]
+    vec_merged = sorted(
+        [(float(c["vector_score"]), card_dia_map.get(c["card_id"], ())) for c in vec_hits]
+        + [(float(c["vector_score"]), _dia_from_ep_cand(c)) for c in ep_vec_hits],
+        key=lambda x: -x[0],
+    )
+    vec_evs = [ev for _, ev in vec_merged]
     stage4 = {
         "vector_active": emb_client is not None,
         "embedding_model": emb_model,
         "cached_embeddings_eligible": cached_vec_count,
         "embedding_coverage_rate": round(cached_vec_count / len(eligible_active), 4) if eligible_active else 0.0,
         "raw_vector_scored_count": len(vec_scored),
-        "vector_above_threshold_count": len(vec_hits),
+        "vector_above_threshold_count": len(vec_hits) + len(ep_vec_hits),
+        "l1_vector_above_threshold_count": len(vec_hits),
+        "l0_vector_above_threshold_count": len(ep_vec_hits),
         "vector_below_threshold_count": below_thresh,
         "vector_score_min": round(min(vec_scored), 4) if vec_scored else None,
         "vector_score_max": round(max(vec_scored), 4) if vec_scored else None,
@@ -529,47 +581,58 @@ def instrument_8stage_recall(
         "vector_recall_at_10": recall_at_k(vec_evs, gold_evidence_dia_ids, 10),
     }
 
-    # Stage 5: Hybrid Fusion (RRF)
-    mode_counts = Counter(str(c.get("retrieval_mode", "none")) for c in candidates)
+    # Stage 5: Hybrid Fusion (RRF) across L1 + L0
+    mode_counts = Counter(str(c.get("retrieval_mode", "none")) for c in (*candidates, *episode_candidates))
     fused_ranked = sorted(
         (c for c in candidates if c.get("rank") is not None),
         key=lambda c: int(c["rank"]),
     )
-    fused_by_base = sorted(
-        (c for c in candidates if c.get("base_score", 0.0) > 0.0),
-        key=lambda c: (not bool(c.get("matched_entity")), -float(c.get("base_score", 0.0)), c["card_id"]),
+    ep_ranked = sorted(
+        (c for c in episode_candidates if c.get("rank") is not None),
+        key=lambda c: int(c["rank"]),
     )
-    fused_evs = [card_dia_map.get(c["card_id"], ()) for c in fused_by_base]
+    fused_merged = sorted(
+        [(float(c.get("base_score", 0.0)), card_dia_map.get(c["card_id"], ())) for c in candidates if c.get("base_score", 0.0) > 0.0]
+        + [(float(c.get("base_score", 0.0)), _dia_from_ep_cand(c)) for c in episode_candidates if c.get("base_score", 0.0) > 0.0],
+        key=lambda x: -x[0],
+    )
+    fused_evs = [ev for _, ev in fused_merged]
     stage5 = {
-        "rrf_active": len(vec_hits) > 0,
+        "rrf_active": (len(vec_hits) + len(ep_vec_hits)) > 0,
         "mode_counts": dict(mode_counts),
-        "fused_candidate_count": len(fused_by_base),
+        "fused_candidate_count": len(fused_merged),
         "fused_recall_at_5": recall_at_k(fused_evs, gold_evidence_dia_ids, 5),
         "fused_recall_at_10": recall_at_k(fused_evs, gold_evidence_dia_ids, 10),
     }
 
-    # Stage 6: Graph Expansion / Reranker (baseline = passthrough; hook for optimization branches)
+    # Stage 6: Graph Expansion / Reranker / Provenance Dedup
     stage6 = {
-        "enabled": False,
-        "mode": "baseline_passthrough",
-        "input_candidates": len(fused_by_base),
-        "output_candidates": len(fused_by_base),
-        "rerank_changes": 0,
+        "enabled": bool(raw_stage6.get("enabled", False)),
+        "mode": str(raw_stage6.get("mode", "baseline_passthrough")),
+        "input_candidates": int(raw_stage6.get("input_candidates", len(fused_merged))),
+        "output_candidates": int(raw_stage6.get("output_candidates", len(fused_merged))),
+        "rerank_changes": int(raw_stage6.get("rerank_changes", 0)),
     }
 
-    # Stage 7: Utility & Temporal Ranking + Final Top-K Selection
+    # Stage 7: Utility & Temporal Ranking + Final Top-K Selection (L1 + L0 combined by score)
     maturity_boosted = sum(1 for c in fused_ranked if float(c.get("maturity_multiplier", 1.0)) != 1.0)
     unused_penalized = sum(1 for c in fused_ranked if float(c.get("unused_multiplier", 1.0)) != 1.0)
-    limit_truncated = sum(1 for c in candidates if c.get("exclusion_reason") == "limit")
-    final_evs = [card_dia_map.get(c["card_id"], ()) for c in fused_ranked]
-    # Also include pinned preferences ahead of recalled entries for end-to-end effective recall
+    limit_truncated = sum(
+        1 for c in (*candidates, *episode_candidates) if c.get("exclusion_reason") in {"limit", "char_budget"}
+    )
+    final_scored_evs = sorted(
+        [(float(c.get("score", 0.0)), card_dia_map.get(c["card_id"], ())) for c in fused_ranked]
+        + [(float(c.get("score", 0.0)), _dia_from_ep_cand(c)) for c in ep_ranked],
+        key=lambda x: -x[0],
+    )
+    final_evs = [ev for _, ev in final_scored_evs]
     pinned_evs = [card_dia_map.get(e.card_id, ()) for e in snapshot.pinned_preferences if e.card_id]
     combined_evs = [*pinned_evs, *final_evs]
     stage7 = {
         "experience_limit": memory._context._experience_limit,
         "maturity_boosted_count": maturity_boosted,
         "unused_penalized_count": unused_penalized,
-        "ranked_candidates_total": len(fused_ranked),
+        "ranked_candidates_total": len(fused_ranked) + len(ep_ranked),
         "selected_count": len(snapshot.experience_entries),
         "limit_truncated_count": limit_truncated,
         "top3_card_ids": [c["card_id"] for c in fused_ranked[:3]],
@@ -589,8 +652,11 @@ def instrument_8stage_recall(
     # Stage 8: Context Assembly (exact rendered blocks injected into the LLM prompt)
     rendered_manual = snapshot.render_manual()
     rendered_experience = snapshot.render_experience() or ""
-    recalled_facts = [e for e in snapshot.experience_entries if e.kind != "reusable_experience"]
+    recalled_facts = [
+        e for e in snapshot.experience_entries if e.kind not in {"reusable_experience", "episode"}
+    ]
     recalled_experiences = [e for e in snapshot.experience_entries if e.kind == "reusable_experience"]
+    recalled_episodes = [e for e in snapshot.experience_entries if e.kind == "episode"]
     total_injected_chars = len(rendered_manual) + len(rendered_experience)
 
     injected_card_ids = [
@@ -599,6 +665,8 @@ def instrument_8stage_recall(
     injected_dia_ids: set[str] = set()
     for cid in injected_card_ids:
         injected_dia_ids.update(card_dia_map.get(cid, ()))
+    for e in recalled_episodes:
+        injected_dia_ids.update(_dia_from_msg_id(e.reference))
 
     evidence_in_context = None
     evidence_coverage_in_context = None
@@ -617,6 +685,7 @@ def instrument_8stage_recall(
         "pinned_preferences_count": len(snapshot.pinned_preferences),
         "recalled_facts_count": len(recalled_facts),
         "recalled_experiences_count": len(recalled_experiences),
+        "recalled_episodes_count": len(recalled_episodes),
         "rendered_manual_chars": len(rendered_manual),
         "rendered_experience_chars": len(rendered_experience),
         "total_injected_chars": total_injected_chars,
@@ -628,11 +697,26 @@ def instrument_8stage_recall(
         "gold_lexical_in_final_context": gold_lexical_in_context,
     }
 
-    # Determine whether gold evidence existed anywhere in SQLite (separates ingestion vs retrieval miss!)
+    # Determine whether gold evidence existed in L1 cards and/or L0 episodes
     all_extracted_dias: set[str] = set()
     for c in active_cards:
         all_extracted_dias.update(card_dia_map.get(c.card_id, ()))
-    evidence_in_db = bool(set(gold_evidence_dia_ids) & all_extracted_dias) if gold_evidence_dia_ids else None
+    l1_evidence_in_db = bool(set(gold_evidence_dia_ids) & all_extracted_dias) if gold_evidence_dia_ids else None
+
+    all_ep_dias: set[str] = set()
+    if gold_evidence_dia_ids:
+        with storage.db.read() as conn:
+            ep_rows = conn.execute(
+                "SELECT user_message_id FROM memory_episodes WHERE scope_key=?",
+                (scope.storage_key,),
+            ).fetchall()
+        for (mid,) in ep_rows:
+            all_ep_dias.update(_dia_from_msg_id(mid))
+    evidence_in_db = (
+        bool(set(gold_evidence_dia_ids) & (all_extracted_dias | all_ep_dias))
+        if gold_evidence_dia_ids
+        else None
+    )
 
     stages = {
         "stage1_query_analysis": stage1,
@@ -644,9 +728,11 @@ def instrument_8stage_recall(
         "stage7_utility_temporal_rank": stage7,
         "stage8_context_assembly": stage8,
         "evidence_in_db": evidence_in_db,
+        "l1_evidence_in_db": l1_evidence_in_db,
         "injected_preview": [
             {
                 "card_id": e.card_id,
+                "reference": e.reference,
                 "kind": e.kind,
                 "match_reason": e.match_reason,
                 "content": e.content[:220],
@@ -1475,9 +1561,14 @@ def _aggregate_8stage_recall(items: list[dict[str, Any]]) -> dict[str, Any]:
             "fused_recall_at_10": _mean_non_null([r["stage5_hybrid_fusion"]["fused_recall_at_10"] for r in recalls]),
         },
         "stage6_graph_or_rerank": {
-            "enabled": False,
-            "mode": "baseline_passthrough",
-            "avg_rerank_changes": 0.0,
+            "enabled": any(bool(r["stage6_graph_or_rerank"].get("enabled")) for r in recalls),
+            "mode": next(
+                (r["stage6_graph_or_rerank"].get("mode") for r in recalls if r["stage6_graph_or_rerank"].get("enabled")),
+                recalls[0]["stage6_graph_or_rerank"].get("mode", "baseline_passthrough"),
+            ),
+            "avg_rerank_changes": _mean_non_null(
+                [r["stage6_graph_or_rerank"].get("rerank_changes", 0) for r in recalls]
+            ),
         },
         "stage7_utility_temporal_rank": {
             "experience_limit": recalls[0]["stage7_utility_temporal_rank"]["experience_limit"],
@@ -1499,10 +1590,14 @@ def _aggregate_8stage_recall(items: list[dict[str, Any]]) -> dict[str, Any]:
             "avg_pinned_preferences": _mean_non_null([r["stage8_context_assembly"]["pinned_preferences_count"] for r in recalls]),
             "avg_recalled_facts": _mean_non_null([r["stage8_context_assembly"]["recalled_facts_count"] for r in recalls]),
             "avg_recalled_experiences": _mean_non_null([r["stage8_context_assembly"]["recalled_experiences_count"] for r in recalls]),
+            "avg_recalled_episodes": _mean_non_null([r["stage8_context_assembly"].get("recalled_episodes_count", 0) for r in recalls]),
             "avg_total_injected_chars": _mean_non_null([r["stage8_context_assembly"]["total_injected_chars"] for r in recalls]),
             "avg_approx_injected_tokens": _mean_non_null([r["stage8_context_assembly"]["approx_injected_tokens"] for r in recalls]),
             "evidence_in_db_rate": _mean_non_null(
                 [1.0 if r.get("evidence_in_db") else (0.0 if r.get("evidence_in_db") is False else None) for r in recalls]
+            ),
+            "l1_evidence_in_db_rate": _mean_non_null(
+                [1.0 if r.get("l1_evidence_in_db") else (0.0 if r.get("l1_evidence_in_db") is False else None) for r in recalls]
             ),
             "evidence_in_final_context_rate": _mean_non_null(
                 [

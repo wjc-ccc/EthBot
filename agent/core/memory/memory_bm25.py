@@ -4,8 +4,18 @@ from collections import OrderedDict
 from agent.types.memory.retrieval import MemoryRetrievalConfig
 import sqlite3
 import threading
-from .retrieval_terms import _terms, _entity_match
+from .retrieval_terms import _terms, _entity_match, _contains
 from .experience_rendering import card_text
+
+
+def _card_subject_allowed(card, requested: set[str]) -> bool:
+    if not requested:
+        return True
+    subject = card.payload.get("subject")
+    if not subject or subject in requested or subject in {"user", "assistant"}:
+        return True
+    blob = " ".join((card_text(card), *card.keywords))
+    return any(_contains(blob, req) for req in requested if req)
 
 
 class MemoryBM25:
@@ -66,20 +76,72 @@ class MemoryBM25:
             )
         requested = {c.payload.get("subject") for c in cards if _entity_match(c, query)}
         found = [
-            (card, values[card.card_id])
+            (card, values[card.card_id] * (1.15 if _entity_match(card, query) else 1.0))
             for card in cards
-            if card.card_id in values
-            and (
-                not requested
-                or not card.payload.get("subject")
-                or card.payload.get("subject") in requested
-                or card.payload.get("subject") in {"user", "assistant"}
-            )
+            if card.card_id in values and _card_subject_allowed(card, requested)
         ]
         return sorted(
             found,
-            key=lambda row: (not _entity_match(row[0], query), -row[1], row[0].card_id),
+            key=lambda row: (-row[1], row[0].card_id),
         )
+
+
+class EpisodeBM25:
+    """In-memory FTS5 BM25 scorer for L0 verbatim episodes."""
+
+    def __init__(self, *, config: MemoryRetrievalConfig | None = None):
+        self.config = config or MemoryRetrievalConfig()
+        self._cache = OrderedDict()
+        self._lock = threading.RLock()
+
+    def _encoded(self, text: str) -> list[str]:
+        return [
+            "t" + value.encode("utf-8").hex()
+            for value in _terms(text, unique=False, config=self.config)
+        ]
+
+    def rank(self, episodes, query: str):
+        if not episodes:
+            return []
+        scopes = {ep.scope_key for ep in episodes}
+        if len(scopes) != 1:
+            raise ValueError("检索索引不能混合身份")
+        tokens = self._encoded(query)
+        if not tokens:
+            return []
+        key = (
+            next(iter(scopes)),
+            len(episodes),
+            episodes[-1].episode_id,
+            max(ep.updated_at for ep in episodes),
+        )
+        with self._lock:
+            conn = self._cache.get(key)
+            if conn is None:
+                conn = sqlite3.connect(":memory:", check_same_thread=False)
+                conn.execute(
+                    "CREATE VIRTUAL TABLE episodes USING fts5(identity UNINDEXED,body)"
+                )
+                conn.executemany(
+                    "INSERT INTO episodes(identity,body) VALUES (?,?)",
+                    (
+                        (ep.episode_id, " ".join(self._encoded(ep.search_text)))
+                        for ep in episodes
+                    ),
+                )
+                self._cache[key] = conn
+                if len(self._cache) > self.config.bm25_cache_size:
+                    self._cache.popitem(last=False)[1].close()
+            self._cache.move_to_end(key)
+            match = " OR ".join('"' + token + '"' for token in dict.fromkeys(tokens))
+            values = dict(
+                conn.execute(
+                    "SELECT identity,-bm25(episodes,0,1.0) FROM episodes WHERE episodes MATCH ?",
+                    (match,),
+                )
+            )
+        found = [(ep, float(values[ep.episode_id])) for ep in episodes if ep.episode_id in values]
+        return sorted(found, key=lambda row: (-row[1], -row[0].occurred_at, row[0].episode_id))
 
 
 _INDEX = MemoryBM25()
@@ -87,3 +149,4 @@ _INDEX = MemoryBM25()
 
 def bm25_cards(cards, query):
     return _INDEX.rank(tuple(cards), query)
+

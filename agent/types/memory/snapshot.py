@@ -107,16 +107,31 @@ class MemorySnapshot(BaseModel):
         return prompt + "\n</memory-context>"
 
     def render_experience(self) -> str | None:
-        from agent.core.memory.experience_rendering import experience_block, facts_block
+        from agent.core.memory.experience_rendering import episodes_block, experience_block, facts_block
         if not self.experience_entries:
             return None
-        facts = [entry.render() for entry in self.experience_entries if entry.kind != "reusable_experience"]
-        experiences = [entry.render() for entry in self.experience_entries if entry.kind == "reusable_experience"]
+        facts = [
+            entry.render()
+            for entry in self.experience_entries
+            if entry.kind not in {"reusable_experience", "episode"}
+        ]
+        experiences = [
+            entry.render()
+            for entry in self.experience_entries
+            if entry.kind == "reusable_experience"
+        ]
+        episodes = [
+            entry.render()
+            for entry in self.experience_entries
+            if entry.kind == "episode"
+        ]
         blocks = []
         if facts:
             blocks.append(facts_block(facts, note=self.prompts.memory_facts_note))
         if experiences:
             blocks.append(experience_block(experiences, note=self.prompts.memory_experience_note))
+        if episodes:
+            blocks.append(episodes_block(episodes, note=self.prompts.memory_episodes_note))
         return "\n\n".join(blocks) if blocks else None
 
     def render(self) -> tuple[ContextBlock, ...]:

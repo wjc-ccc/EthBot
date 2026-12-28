@@ -18,7 +18,7 @@ class MemoryExperienceConfig:
     disable_maturity_threshold: float = -0.25
     unused_threshold: int = 5
     unused_weight: float = 0.75
-    embedding_batch_size: int = 8
+    embedding_batch_size: int = 16
     embedding_timeout_seconds: float = 10.0
     embedding_max_dimensions: int = 65536
     judge_batch_size: int = 3

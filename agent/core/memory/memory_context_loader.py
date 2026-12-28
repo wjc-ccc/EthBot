@@ -125,14 +125,22 @@ class MemoryContextLoader:
         with trace_operation("memory.recall", inputs=dict(query=query, limit=self._experience_limit)) as evidence:
             if self._experience_retriever is None or not query.strip():
                 hits = ()
-                evidence.update(status="skipped", outputs=dict(reason="empty_query" if not query.strip() else "retriever_unavailable", candidates=[]))
+                evidence.update(status="skipped", outputs=dict(reason="empty_query" if not query.strip() else "retriever_unavailable", candidates=[], episode_candidates=[]))
             else:
                 try:
+                    query_vector = (
+                        self._experience_retriever.embed_query(query)
+                        if hasattr(self._experience_retriever, "embed_query")
+                        else None
+                    )
                     if hasattr(self._experience_retriever, "recall_with_trace"):
                         recall_fn = self._experience_retriever.recall_with_trace
+                        sig_params = inspect.signature(recall_fn).parameters
                         kwargs = dict(limit=self._experience_limit)
-                        if "exclude_card_ids" in inspect.signature(recall_fn).parameters:
+                        if "exclude_card_ids" in sig_params:
                             kwargs["exclude_card_ids"] = pinned_ids
+                        if "query_vector" in sig_params:
+                            kwargs["query_vector"] = query_vector
                         hits, candidates, terms = recall_fn(scope, query, **kwargs)
                     else:
                         from .retrieval_terms import _terms
@@ -142,8 +150,45 @@ class MemoryContextLoader:
                             kwargs["exclude_card_ids"] = pinned_ids
                         hits = recall_fn(scope, query, **kwargs)
                         candidates, terms = [], _terms(query)
-                    evidence["outputs"] = dict(terms=list(terms), candidates=[dict(c,
-                        source_ref="card:" + c["card_id"], source_version=str(c["revision"])) for c in candidates])
+
+                    episode_hits = ()
+                    episode_candidates = []
+                    stage6_meta = {"enabled": False, "mode": "baseline_passthrough", "input_candidates": 0, "output_candidates": 0, "rerank_changes": 0}
+                    if (
+                        is_personal_scope(scope)
+                        and self.config.episode_limit > 0
+                        and self.config.episode_max_chars > 0
+                        and hasattr(self._experience_retriever, "recall_episodes_with_trace")
+                    ):
+                        covered_msg_ids = tuple(
+                            ref.partition(":")[2]
+                            for h in hits
+                            for ref in getattr(h, "evidence_refs", ())
+                            if ref.startswith("message:")
+                        )
+                        ep_fn = self._experience_retriever.recall_episodes_with_trace
+                        ep_hits, episode_candidates, stage6_meta = ep_fn(
+                            scope,
+                            query,
+                            limit=self.config.episode_limit,
+                            max_chars=self.config.episode_max_chars,
+                            exclude_session_id=session_id,
+                            covered_message_ids=covered_msg_ids,
+                            query_vector=query_vector,
+                        )
+                        episode_hits = ep_hits
+
+                    all_hits = (*hits, *episode_hits)
+                    evidence["outputs"] = dict(
+                        terms=list(terms),
+                        candidates=[
+                            dict(c, source_ref="card:" + c["card_id"], source_version=str(c["revision"]))
+                            for c in candidates
+                        ],
+                        episode_candidates=episode_candidates,
+                        stage6=stage6_meta,
+                    )
+                    hits = all_hits
                 except Exception as exc:
                     hits = ()
                     evidence.update(status="failed", error=f"{type(exc).__name__}: {exc}")
