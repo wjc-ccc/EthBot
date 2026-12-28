@@ -8,7 +8,7 @@ Agent/channel 包 — 平台适配层
 平台 channel（feishu/qq/wechat）由 registry.autostart_channels 按配置自动启用：
 registry.json 未显式 "enable": false 且 .env 凭据填齐即连接。
 名字、env 变量名、依赖、提示词都声明在 channel 类属性上，registry 只读取。
-CLI 与 Frontier 不走注册表，由 main 直接注册；回复经 gateway.ask 同步返回。
+CLI 与 Frontier 不走注册表，由启动装配直接注册；回复经 gateway.ask 同步返回。
 
 新增平台：继承 BaseChannel，实现 start / parse_to_InboundEvent / deliver_to_OutboundEvent，
 按需覆写 _has_media、should_accept、_close_connection，再加入 registry.PLATFORM_CHANNELS。

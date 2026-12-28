@@ -2,7 +2,7 @@
 Events — 统一事件模型 + 进程内事件总线
 
 Loop 每走一步就 publish 一个 LoopEvent，供两个用途：
-    1. 可视化前端实时展示（frontier 前端经 SSE 订阅）
+    1. 可视化前端实时展示（经 SSE 订阅）
     2. 对话回放与复现（按事件序列重建完整上下文）
 """
 from __future__ import annotations

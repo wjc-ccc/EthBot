@@ -22,6 +22,16 @@ def test_agent_main_script_does_not_shadow_stdlib_types():
     assert "--cli" in result.stdout
 
 
+def test_runtime_config_example_is_loadable():
+    import json
+    from agent.types.runtime import RuntimeConfig
+    payload = json.loads((ROOT / "runtime-config.example.json").read_text(encoding="utf-8"))
+    config = RuntimeConfig.from_dict(payload)
+    assert config.use_memory is True
+    assert config.gateway_config.workers == 4
+    assert config.permissions.allow == ("bash(pytest *)",)
+
+
 def test_main_loads_nested_runtime_config(tmp_path, monkeypatch):
     import json
     from agent import main

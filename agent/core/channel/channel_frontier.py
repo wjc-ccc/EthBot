@@ -1,7 +1,7 @@
 """
 FrontierChannel — 可视化前端适配器
 
-前端（frontier/）经 HTTP API 与后端交互：
+前端经 HTTP API 与后端交互：
     入站：POST /api/chat 的 JSON body 就是 raw，这里归一化为 InboundEvent
     出站：HTTP 层用 gateway.ask 同步拿回复直接返回；
           deliver_to_OutboundEvent 仅做日志（保持 Channel 契约完整）

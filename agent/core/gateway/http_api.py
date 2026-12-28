@@ -1,12 +1,13 @@
 """
 FrontierHttpServer — 可视化前端的 HTTP / SSE 入口
 
-供 frontier 前端接入的 Web 服务：
+供前端接入的 Web 服务：
     POST /api/chat      : 发送消息，同步获取 Agent 回复（走完整 MessageBus 链路）
     GET  /api/events    : SSE 实时事件流（turn_start / llm_response / tool_call ...）
     GET  /api/status    : Gateway 运行状态（channel / 队列 / 会话 / 模型 / 工具）
     GET  /api/sessions  : 当前会话列表
     POST /api/reset     : 重开指定会话（等同 /new）
+    GET/POST /api/board/items, PATCH/DELETE /api/board/items/{id} : 任务看板读写
     GET  /api/debug/memory/session :（flag）当前用户 SQLite 会话只读视图
     GET  /api/debug/memory/sessions :（flag）当前用户全部 session（含已结束）
     GET  /api/debug/memory/turns :（flag）指定 session 的 turn 列表
@@ -17,6 +18,8 @@ FrontierHttpServer — 可视化前端的 HTTP / SSE 入口
     GET  /api/debug/tables/rows    :（flag）指定表的分页行
     GET  /api/debug/traces/modules :（flag）已注册 trace 模式
     GET  /api/debug/traces         :（flag）某一模式的 trace 列表
+    GET  /api/debug/traces/perception/context :（flag）指定 turn 的请求上下文快照
+    GET  /api/debug/traces/memory  :（flag）记忆 trace 详情（/run、/runs、/source 查询运行与来源）
 
 不引入 fastapi/flask：ThreadingHTTPServer 每个连接一个线程，
 与 Gateway 的线程模型天然匹配；SSE 长连接就是一个阻塞读队列的线程。
@@ -26,7 +29,7 @@ FrontierHttpServer — 可视化前端的 HTTP / SSE 入口
       拦不住跨站「简单请求」本身被执行
     - 配置 api_token 后，请求必须带 Authorization: Bearer <token>
     - 监听非本机地址时必须配置 api_token
-这是操作者接口：body 中的 user_id / chat_id 由调用方指定（评测会用多身份）。
+这是操作者接口：body 中的 user_id / chat_id 由调用方指定（支持多身份）。
 """
 from __future__ import annotations
 

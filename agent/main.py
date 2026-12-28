@@ -9,7 +9,7 @@ build_runtime() 装配 AgentRuntime，模块职责见 agent/core/runtime.py：
     Gateway + MessageBus（消息运输和同会话排队；可选 Memory）
 
 main() 提供两种运行模式：
-    python main.py            → HTTP 模式：frontier 前端的后端（默认 :8000）
+    python main.py            → HTTP 模式：HTTP API 服务（默认 :8000）
     python main.py --cli      → 终端对话模式
 
 记忆开关：
@@ -78,7 +78,7 @@ def _print_runtime_banner(runtime: AgentRuntime) -> None:
 
 
 def _run_http(runtime: AgentRuntime, *, port: int, enable_memory_debug: bool) -> None:
-    """HTTP 模式：Gateway + FrontierHttpServer，供 frontier 前端调用。"""
+    """HTTP 模式：Gateway + FrontierHttpServer，提供 HTTP / SSE 接口。"""
     from .core.provider import AGENT_HTTP_ALLOWED_ORIGINS, AGENT_HTTP_TOKEN
 
     gateway = runtime.gateway
