@@ -179,9 +179,41 @@ def render_tool_result(name, data):
 
 
 def render_card(item):
-    from agent.core.memory.experience_rendering import card_text,card_references
-    lines=[f"卡片：{item.card_id}",f"类别：{item.kind.value}",f"版本：{item.revision}","正文：",card_text(item)]
-    if item.payload.get('subject'): lines.insert(3,'对象：'+item.payload['subject'])
-    if item.kind.value=='reusable_experience': lines.append('结果类型：'+item.payload['outcome_status'])
-    lines.extend('引用：'+reference for reference in card_references(item))
+    from agent.core.memory.experience_rendering import card_text, card_references
+    body = card_text(item)
+    meta = [f"卡片：{item.card_id}", f"类别：{item.kind.value}", f"版本：{item.revision}"]
+    if item.payload.get("subject"):
+        meta.append("对象：" + item.payload["subject"])
+    if item.updated_at is not None:
+        date_str = item.updated_at.strftime("%Y-%m-%d")
+        if date_str not in body:
+            meta.append("日期：" + date_str)
+    if item.status.value == "superseded":
+        meta.append("状态：历史已更替（旧版本，仅供追溯演化）")
+    lines = [" | ".join(meta), "正文：" + body]
+    if item.kind.value == "reusable_experience":
+        lines.append("结果类型：" + item.payload["outcome_status"])
+    refs = card_references(item)
+    if refs:
+        lines.append("引用：" + "、".join(refs))
     return "\n".join(lines)
+
+
+def render_card_compact(item, *, superseded_contents: tuple[str, ...] = ()):
+    """L3 常驻画像与偏好紧凑渲染：最大化单位字符信息密度并保留演化脉络。"""
+    from agent.core.memory.experience_rendering import card_text
+    body = " ".join(card_text(item).split())
+    tags = []
+    if item.updated_at is not None:
+        date_str = item.updated_at.strftime("%Y-%m-%d")
+        if date_str not in body:
+            tags.append(date_str)
+    attr = str(item.payload.get("attribute") or "").strip()
+    if attr:
+        tags.append(attr)
+    prefix = f"[{' | '.join(tags)}] " if tags else ""
+    line = f"{prefix}{body}"
+    if superseded_contents:
+        old_brief = " → ".join(" ".join(c.split())[:100] for c in superseded_contents[-2:])
+        line += f" (Previously/演化前: {old_brief})"
+    return line

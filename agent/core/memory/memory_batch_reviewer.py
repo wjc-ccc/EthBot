@@ -87,6 +87,28 @@ class MemoryBatchReviewer:
             support = "\n".join(
                 (*proposal.source_texts.values(), proposal.support_text)
             )
+            allowed_date_nums: set[str] = set()
+            from datetime import datetime, timedelta, timezone
+
+            for ref in proposal.source_refs:
+                if ref.source_type == "message" and ref.source_id in users:
+                    ts = users[ref.source_id].created_at
+                    if ts:
+                        sec = ts / 1000 if abs(ts) >= 1_000_000_000_000 else ts
+                        base_dt = datetime.fromtimestamp(sec, tz=timezone.utc)
+                        for delta in range(-31, 32):
+                            d = base_dt + timedelta(days=delta)
+                            allowed_date_nums.update(
+                                (
+                                    str(d.year),
+                                    f"{d.month:02d}",
+                                    str(d.month),
+                                    f"{d.day:02d}",
+                                    str(d.day),
+                                )
+                            )
+                        allowed_date_nums.add(str(base_dt.year - 1))
+                        allowed_date_nums.add(str(base_dt.year + 1))
             text = (
                 experience_content(proposal.payload)
                 if proposal.kind is UserCardKind.REUSABLE_EXPERIENCE
@@ -100,7 +122,12 @@ class MemoryBatchReviewer:
                 codes.append("claim_without_source_overlap")
             if any(
                 re.fullmatch(r"\d+(?:\.\d+)*", word)
-                for word in unsupported_anchors(text, support, config=self.evidence_config)
+                for word in unsupported_anchors(
+                    text,
+                    support,
+                    config=self.evidence_config,
+                    allowed_date_numbers=allowed_date_nums,
+                )
             ):
                 codes.append("unsupported_numeric_claim")
             if proposal.kind.value in (

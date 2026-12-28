@@ -102,11 +102,49 @@ def _han_number(match: re.Match) -> str:
     return str(total + current)
 
 
-def unsupported_anchors(claim: str, evidence: str, *, config: MemoryEvidenceConfig | None = None) -> tuple[str, ...]:
-    # 卡片常把原文“两秒”写成“2 秒”，数字锚点也接受原文中的中文数字。
+_EN_NUMBER_WORDS = {
+    "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+    "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
+    "ten": "10", "eleven": "11", "twelve": "12", "thirteen": "13",
+    "fourteen": "14", "fifteen": "15", "sixteen": "16", "seventeen": "17",
+    "eighteen": "18", "nineteen": "19", "twenty": "20", "thirty": "30",
+    "forty": "40", "fifty": "50", "sixty": "60", "seventy": "70",
+    "eighty": "80", "ninety": "90", "hundred": "100", "thousand": "1000",
+    "dozen": "12", "first": "1", "second": "2", "third": "3", "fourth": "4",
+    "fifth": "5", "sixth": "6", "seventh": "7", "eighth": "8", "ninth": "9",
+    "tenth": "10", "eleventh": "11", "twelfth": "12",
+}
+_EN_NUMBER_RE = re.compile(
+    r"\b(" + "|".join(sorted(_EN_NUMBER_WORDS, key=len, reverse=True)) + r")\b",
+    re.IGNORECASE,
+)
+_ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b")
+
+
+def _en_number(match: re.Match) -> str:
+    return _EN_NUMBER_WORDS.get(match.group(1).lower(), match.group(0))
+
+
+def unsupported_anchors(
+    claim: str,
+    evidence: str,
+    *,
+    config: MemoryEvidenceConfig | None = None,
+    allowed_date_numbers: set[str] | frozenset[str] = frozenset(),
+) -> tuple[str, ...]:
+    # 卡片常把原文“两秒”/“ten”写成“2 秒”/“10”，数字锚点接受中英文数词与由轮次时间戳换算的合法日期数字。
     config = config or MemoryEvidenceConfig()
-    quoted = evidence.casefold() + "\n" + _HAN_NUMBER.sub(_han_number, evidence)
+    normalized_en = _EN_NUMBER_RE.sub(_en_number, evidence)
+    quoted = evidence.casefold() + "\n" + _HAN_NUMBER.sub(_han_number, evidence) + "\n" + normalized_en
     missing = {anchor for anchor in config.claim_anchors.findall(claim) if anchor.casefold() not in quoted}
     source_numbers = set(config.numeric_anchors.findall(quoted))
-    missing.update(anchor for anchor in config.numeric_anchors.findall(claim) if anchor not in source_numbers)
+    # 仅放行出现在显式 YYYY-MM-DD 日期中的合法换算日期数字，防止背景任意数字逃逸。
+    claim_date_nums: set[str] = set()
+    if allowed_date_numbers:
+        for y, m, d in _ISO_DATE_RE.findall(claim):
+            for part in (y, m, d, str(int(m)), str(int(d))):
+                if part in allowed_date_numbers:
+                    claim_date_nums.add(part)
+    allowed_nums = source_numbers | claim_date_nums
+    missing.update(anchor for anchor in config.numeric_anchors.findall(claim) if anchor not in allowed_nums)
     return tuple(sorted(missing))

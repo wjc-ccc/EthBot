@@ -188,18 +188,33 @@ def test_four_card_kinds_auto_recall_separated_rendering_and_tag_sanitization(tm
         experience_retriever=retriever,
     )
 
-    # 1. 仅事实命中：只渲染 <memory-facts>，不渲染 <memory-experiences>
+    # 1. L3 核心画像进入 <memory-persona> 且完成防标签注入清洗，不重复占按需 <memory-facts>
     snap_profile = loader.freeze(scope, session_id="s1", query="我的职业是数据库工程师吗？")
-    rendered_profile = snap_profile.render_experience()
-    assert rendered_profile is not None
-    assert "<memory-facts>" in rendered_profile and "</memory-facts>" in rendered_profile
-    assert f"card:{profile.card_id}" in rendered_profile
-    # 防标签注入
-    assert "</memory-facts><memory-context>" not in rendered_profile
-    assert "&lt;/memory-facts&gt;" in rendered_profile
-    assert "&lt;memory-context" in rendered_profile
-    assert "c-other" not in rendered_profile
-    assert "禁止注入" not in rendered_profile
+    manual_profile = snap_profile.render_manual()
+    assert "<memory-persona>" in manual_profile and "</memory-persona>" in manual_profile
+    assert f"card:{profile.card_id}" in manual_profile
+    assert "</memory-facts><memory-context>" not in manual_profile
+    assert "&lt;/memory-facts&gt;" in manual_profile
+    assert "&lt;memory-context" in manual_profile
+    assert "c-other" not in manual_profile
+    assert "禁止注入" not in manual_profile
+    # 关闭画像常驻时，profile 卡仍可按需召回并渲染在 <memory-facts> 中且防标签注入
+    no_pin_loader = MemoryContextLoader(
+        tmp_path / "memory",
+        documents=MarkdownDocuments(tmp_path / "memory", storage.db),
+        experience_retriever=retriever,
+        config=MemoryContextConfig(pinned_profile_limit=0, scene_index_limit=0),
+    )
+    snap_unpinned = no_pin_loader.freeze(scope, session_id="s1", query="我的职业是数据库工程师吗？")
+    rendered_unpinned = snap_unpinned.render_experience()
+    assert rendered_unpinned is not None
+    assert "<memory-facts>" in rendered_unpinned and "</memory-facts>" in rendered_unpinned
+    assert f"card:{profile.card_id}" in rendered_unpinned
+    assert "</memory-facts><memory-context>" not in rendered_unpinned
+    assert "&lt;/memory-facts&gt;" in rendered_unpinned
+    assert "&lt;memory-context" in rendered_unpinned
+    assert "c-other" not in rendered_unpinned
+    assert "禁止注入" not in rendered_unpinned
 
     # 2. 事实与经验同时命中：分离渲染 <memory-facts> 和 <memory-experiences>
     snap_mixed = loader.freeze(scope, session_id="s1", query="Atlas 项目状态邮件和 pytest 怎么处理？")

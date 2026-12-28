@@ -66,6 +66,9 @@ class LoadedDocument(BaseModel):
     reference: str | None = None
 
 
+from agent.types.memory.pipeline import MemorySceneItem
+
+
 ## 所有类型的memory的核心字段 用于按照存在情况提取对应路径下的记忆
 class MemorySnapshot(BaseModel):
     """Memory → Perception 的稳定 Interface；同一 Turn 内不可变。"""
@@ -77,15 +80,57 @@ class MemorySnapshot(BaseModel):
     built_at: float
     diagnostics: tuple[MemoryDiagnostic, ...] = ()
     documents: tuple[LoadedDocument, ...] = ()
+    pinned_profiles: tuple[ExperienceEntry, ...] = ()
     pinned_preferences: tuple[ExperienceEntry, ...] = ()
+    scene_entries: tuple[MemorySceneItem, ...] = ()
     experience_entries: tuple[ExperienceEntry, ...] = ()
+    episode_entries: tuple[ExperienceEntry, ...] = ()
+    inline_project_doc_max_chars: int = Field(default=1600, exclude=True)
     trace_steps: tuple[MemoryStep, ...] = Field(default=(), exclude=True)
     prompts: PromptConfig = Field(default_factory=PromptConfig, exclude=True)
 
     def document_sections(self):
-        return tuple((document, '<memory-layer layer="{}" source="{}">\n{}\n</memory-layer>'.format(
-            document.book.layer.value, escape(document.source, quote=True), _sanitize(document.book.content)))
-            for document in self.documents if document.book.content.strip())
+        from pathlib import Path
+        from agent.core.memory.memory_chunker import outline_markdown
+
+        sections = []
+        for document in self.documents:
+            content = document.book.content
+            if not content.strip():
+                continue
+            rendered_body = content
+            # 超长项目知识文档改以结构化大纲注入，避免每轮全量灌注挤占上下文预算。
+            if (
+                document.book.layer is MemoryLayer.PROJECT
+                and self.inline_project_doc_max_chars > 0
+                and len(content) > self.inline_project_doc_max_chars
+            ):
+                rendered_body = outline_markdown(
+                    content,
+                    title=Path(document.book.path).name,
+                    reference=document.reference,
+                    max_chars=min(900, self.inline_project_doc_max_chars),
+                )
+            sections.append(
+                (
+                    document,
+                    '<memory-layer layer="{}" source="{}">\n{}\n</memory-layer>'.format(
+                        document.book.layer.value,
+                        escape(document.source, quote=True),
+                        _sanitize(rendered_body),
+                    ),
+                )
+            )
+        return tuple(sections)
+
+    def render_pinned_profiles(self) -> str | None:
+        from agent.core.memory.experience_rendering import persona_block
+        if not self.pinned_profiles:
+            return None
+        return persona_block(
+            [entry.render() for entry in self.pinned_profiles],
+            note=self.prompts.memory_persona_note,
+        )
 
     def render_pinned_preferences(self) -> str | None:
         from agent.core.memory.experience_rendering import preferences_block
@@ -96,27 +141,49 @@ class MemorySnapshot(BaseModel):
             note=self.prompts.memory_preferences_note,
         )
 
+    def render_scenes(self) -> str | None:
+        from agent.core.memory.experience_rendering import scenes_block
+        if not self.scene_entries:
+            return None
+        return scenes_block(
+            [scene.render() for scene in self.scene_entries],
+            note=self.prompts.memory_scenes_note,
+        )
+
     def render_manual(self) -> str:
         sections = [text for _, text in self.document_sections()]
+        persona = self.render_pinned_profiles()
+        if persona:
+            sections.append(persona)
         pinned = self.render_pinned_preferences()
         if pinned:
             sections.append(pinned)
+        scenes = self.render_scenes()
+        if scenes:
+            sections.append(scenes)
         prompt = "<memory-context>\n" + self.prompts.memory_context_note
         if sections:
             prompt += "\n\n" + "\n\n".join(sections)
         return prompt + "\n</memory-context>"
 
     def render_experience(self) -> str | None:
-        from agent.core.memory.experience_rendering import experience_block, facts_block
-        if not self.experience_entries:
+        from agent.core.memory.experience_rendering import (
+            episodes_block,
+            experience_block,
+            facts_block,
+        )
+        if not self.experience_entries and not self.episode_entries:
             return None
         facts = [entry.render() for entry in self.experience_entries if entry.kind != "reusable_experience"]
         experiences = [entry.render() for entry in self.experience_entries if entry.kind == "reusable_experience"]
+        episodes = [entry.render() for entry in self.episode_entries]
         blocks = []
         if facts:
             blocks.append(facts_block(facts, note=self.prompts.memory_facts_note))
         if experiences:
             blocks.append(experience_block(experiences, note=self.prompts.memory_experience_note))
+        if episodes:
+            blocks.append(episodes_block(episodes, note=self.prompts.memory_episodes_note))
         return "\n\n".join(blocks) if blocks else None
 
     def render(self) -> tuple[ContextBlock, ...]:

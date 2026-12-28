@@ -50,3 +50,4 @@ Thumbs.db
 /frontend/
 /scripts/
 /agent/types/eval/
+eval/.cache/

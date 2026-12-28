@@ -28,8 +28,33 @@ def _normal(text: str) -> str:
     return " ".join(text.casefold().split())
 
 
+def _english_stem(word: str) -> str | None:
+    """对纯英文词做轻量保守词干归一化（不影响路径、错误码与含数字标识符）。"""
+    if len(word) < 4 or not word.isascii() or not word.isalpha():
+        return None
+    if word.endswith("ies") and len(word) >= 5:
+        return word[:-3] + "y"
+    if word.endswith("ing") and len(word) >= 6:
+        stem = word[:-3]
+        if len(stem) >= 4 and stem[-1] == stem[-2]:
+            stem = stem[:-1]
+        return stem
+    if word.endswith("ied") and len(word) >= 5:
+        return word[:-3] + "y"
+    if word.endswith("ed") and len(word) >= 5:
+        stem = word[:-2]
+        if len(stem) >= 4 and stem[-1] == stem[-2]:
+            stem = stem[:-1]
+        return stem
+    if word.endswith(("ses", "xes", "zes", "ches", "shes")) and len(word) >= 5:
+        return word[:-2]
+    if word.endswith("s") and not word.endswith(("ss", "us", "is")) and len(word) >= 4:
+        return word[:-1]
+    return None
+
+
 def _terms(query: str, *, unique: bool = True, config=None) -> tuple[str, ...]:
-    """使用成熟中文分词，英文标识符与路径保留完整。"""
+    """使用成熟中文分词与保守英文词干归一化，英文标识符与路径保留完整。"""
     from agent.types.memory.retrieval import MemoryRetrievalConfig
     config = config or MemoryRetrievalConfig()
     import jieba
@@ -40,11 +65,15 @@ def _terms(query: str, *, unique: bool = True, config=None) -> tuple[str, ...]:
     for part in re.split(r"([a-z]:/[a-z0-9_./+#-]+|[a-z0-9_./+#-]+)", normalized):
         if not part:
             continue
-        pieces = (
-            [part]
-            if re.fullmatch(r"(?:[a-z]:/)?[a-z0-9_./+#-]+", part)
-            else jieba.lcut_for_search(part, HMM=config.tokenizer_hmm)
-        )
+        is_ascii_ident = bool(re.fullmatch(r"(?:[a-z]:/)?[a-z0-9_./+#-]+", part))
+        if is_ascii_ident:
+            pieces = [part]
+            # 复合路径/错误码/下划线标识符额外拆出子词（如 artifacts/weekly → artifacts、weekly），同时保留完整原词。
+            if any(sep in part for sep in ("/", "_", "-", ".")):
+                sub_parts = [sub for sub in re.split(r"[/_\-.]+", part) if len(sub) >= 2]
+                pieces.extend(sub_parts)
+        else:
+            pieces = jieba.lcut_for_search(part, HMM=config.tokenizer_hmm)
         for value in pieces:
             value = value.strip()
             if (
@@ -56,7 +85,17 @@ def _terms(query: str, *, unique: bool = True, config=None) -> tuple[str, ...]:
                 continue
             if not value.isascii() and len(value) < config.non_ascii_min_chars:
                 continue
+            if value.isascii() and len(value) == 1 and value.isalpha():
+                continue
             tokens.append(value)
+            stem = _english_stem(value)
+            if (
+                stem
+                and stem != value
+                and stem not in config.generic_terms
+                and stem not in config.stop_terms
+            ):
+                tokens.append(stem)
     return tuple(dict.fromkeys(tokens)) if unique else tuple(tokens)
 
 
@@ -107,9 +146,33 @@ def _excerpt(value: str, terms: tuple[str, ...], *, limit: int | None = None, le
     text = " ".join(value.split())
     if len(text) <= limit:
         return text
-    positions = [text.casefold().find(term) for term in terms]
-    positions = [position for position in positions if position >= 0]
-    start = max(0, min(positions) - leading_chars) if positions else 0
+    low = text.casefold()
+    # 收集所有查询词命中位置，按窗口内覆盖的不同词数与长词权重选择最密集锚点，避免总停在开头导语。
+    hit_positions: list[tuple[int, str]] = []
+    for term in terms:
+        t_low = term.casefold()
+        if not t_low:
+            continue
+        pos = low.find(t_low)
+        while pos >= 0:
+            hit_positions.append((pos, t_low))
+            if len(hit_positions) >= 80:
+                break
+            pos = low.find(t_low, pos + len(t_low))
+    if not hit_positions:
+        start = 0
+    else:
+        best_start = 0
+        best_score = -1.0
+        for pos, _ in hit_positions:
+            win_start = max(0, pos - leading_chars)
+            win_end = min(len(text), win_start + limit)
+            covered_terms = {t for p, t in hit_positions if win_start <= p < win_end}
+            score = sum(1.0 + min(len(t), 12) * 0.15 for t in covered_terms)
+            if score > best_score:
+                best_score = score
+                best_start = win_start
+        start = best_start
     end = min(len(text), start + limit)
     return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
 
