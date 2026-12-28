@@ -28,24 +28,3 @@ jobs:
         run: python -m pip install -r requirements-dev.txt
       - name: Run pytest
         run: python -m pytest -q --durations=10
-
-  frontend:
-    name: Frontier tests and build
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: frontier
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-          cache: 'npm'
-          cache-dependency-path: frontier/package-lock.json
-      - name: Install npm dependencies
-        run: npm ci
-      - name: Run Vitest
-        run: npm test
-      - name: Type-check and build Frontier
-        run: npm run build

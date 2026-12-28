@@ -98,7 +98,6 @@ def _run_http(runtime: AgentRuntime, *, port: int, enable_memory_debug: bool) ->
         print(f"[board] 任务看板库: {notes_store.path}")
         if AGENT_HTTP_TOKEN is None:
             print("[backend] 未配置 AGENT_HTTP_TOKEN：仅限本机访问，浏览器 Origin 白名单仍生效")
-        print("[backend] 前端开发: cd frontier && npm run dev")
         if enable_memory_debug:
             print("[backend] Memory Debug API 已开启（/api/debug/memory/*）")
         _print_runtime_banner(runtime)
