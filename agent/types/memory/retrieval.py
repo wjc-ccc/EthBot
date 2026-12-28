@@ -59,7 +59,33 @@ class MemoryRetrievalConfig(PolicyConfig):
             "如何",
         }
     )
-    stop_terms: frozenset[str] = frozenset(("项目", "之前", "请问", "一下", "怎么", "如何", "进行", "处理"))
+    stop_terms: frozenset[str] = frozenset(
+        (
+            # 中文停用词
+            "项目", "之前", "请问", "一下", "怎么", "如何", "进行", "处理",
+            # 英文高频功能停用词（避免稀释英文 BM25 IDF）
+            "a", "an", "the", "and", "or", "but", "if", "then", "than", "so",
+            "in", "on", "at", "to", "for", "of", "by", "with", "from", "into",
+            "onto", "over", "under", "about", "as", "is", "am", "are", "was",
+            "were", "be", "been", "being", "do", "does", "did", "doing", "done",
+            "have", "has", "had", "having", "will", "would", "shall", "should",
+            "can", "could", "may", "might", "must", "this", "that", "these",
+            "those", "there", "here", "what", "which", "who", "whom", "whose",
+            "where", "when", "why", "how", "i", "me", "my", "mine", "myself",
+            "you", "your", "yours", "yourself", "he", "him", "his", "she", "her",
+            "hers", "it", "its", "we", "us", "our", "ours", "they", "them",
+            "their", "theirs", "not", "no", "nor", "very", "just", "also",
+            "only", "too", "some", "any", "all", "each", "few", "more", "most",
+            "other", "such", "own", "same", "both", "much", "many", "still",
+            "well", "really", "actually", "basically", "already", "yet", "ever",
+            "please", "tell", "know", "think", "want", "need", "like", "make",
+            "made", "get", "got", "give", "take", "took", "say", "said",
+            "mention", "mentioned", "previous", "previously", "conversation",
+            "chat", "discuss", "discussed", "discussion", "talk", "talked",
+            "remember", "remind", "recently", "something", "anything", "ways",
+            "ideas", "suggestions", "suggest", "tips", "help", "looking",
+        )
+    )
     non_ascii_min_chars: PositiveInt = 2
     specific_ascii_min_chars: PositiveInt = 3
     tokenizer_hmm: bool = False
@@ -84,15 +110,18 @@ class MemoryRetrievalConfig(PolicyConfig):
     bm25_attribute_weight: PositiveFloat = 2.0
     bm25_body_weight: PositiveFloat = 1.0
     fusion_method: str = "weighted_rrf"
-    rrf_k: PositiveInt = 40
+    rrf_k: PositiveInt = 15
     rrf_candidate_limit: PositiveInt = 30
     bm25_weight: PositiveFloat = 1.0
-    vector_weight: PositiveFloat = 1.2
+    vector_weight: PositiveFloat = 1.8
     entity_match_boost: float = 0.12
     rrf_maturity_scale: float = 0.08
-    vector_min_similarity: float = 0.48
+    vector_min_similarity: float = 0.46
+    episode_vector_min_similarity: float = 0.40
+    episode_vector_pool_limit: PositiveInt = 1024
+    episode_snippet_chars: PositiveInt = 960
     query_embedding_timeout_seconds: PositiveFloat = 15.0
-    query_embedding_cache_size: NonNegativeInt = 256
+    query_embedding_cache_size: NonNegativeInt = 2048
     rewrite_mode: str = "rule"
     rerank_model: str = "passthrough"
     chunk_max_chars: PositiveInt = 700
@@ -113,6 +142,12 @@ class MemoryRetrievalConfig(PolicyConfig):
             or not -1.0 <= self.vector_min_similarity <= 1.0
         ):
             raise ValueError("vector_min_similarity 必须是 [-1, 1] 之间的有限实数")
+        if (
+            isinstance(self.episode_vector_min_similarity, bool)
+            or not math.isfinite(self.episode_vector_min_similarity)
+            or not -1.0 <= self.episode_vector_min_similarity <= 1.0
+        ):
+            raise ValueError("episode_vector_min_similarity 必须是 [-1, 1] 之间的有限实数")
         if self.fusion_method not in {"weighted_rrf", "weighted_score"}:
             raise ValueError("fusion_method 必须为 weighted_rrf 或 weighted_score")
         if self.rewrite_mode not in {"off", "rule", "llm"}:

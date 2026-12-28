@@ -24,7 +24,7 @@ class MemoryChunkItem(BaseModel):
 
 
 class MemorySceneItem(BaseModel):
-    """L2 场景/项目聚合视图：按 subject 实时聚合当前有效原子记忆。"""
+    """L2 场景/项目聚合视图：按 subject 实时聚合当前有效原子记忆与演化轨迹。"""
 
     model_config = ConfigDict(frozen=True)
 
@@ -32,29 +32,37 @@ class MemorySceneItem(BaseModel):
     subject: str
     fact_count: int = Field(default=0, ge=0)
     experience_count: int = Field(default=0, ge=0)
+    superseded_count: int = Field(default=0, ge=0)
     summary: str
+    evolution_note: str = ""
     card_ids: tuple[str, ...] = ()
     updated_at: datetime | None = None
 
     def render(self) -> str:
-        return (
+        base = (
             f"- [{self.subject}] 事实 {self.fact_count} 条 / 经验 {self.experience_count} 条："
             f"{self.summary}"
         )
+        if self.evolution_note:
+            base += f"（{self.evolution_note}）"
+        return base
 
 
 class MemoryQueryRewriteItem(BaseModel):
-    """阶段 3 Query 改写与实体保护输出项。"""
+    """阶段 3 Query 改写、意图识别、子查询拆解与实体保护输出项。"""
 
     model_config = ConfigDict(frozen=True)
 
     mode: Literal["off", "rule", "llm"] = "off"
-    version: str = "memory-rewrite-v1"
+    version: str = "memory-rewrite-v2"
     original_query: str
     rewritten_query: str
     lexical_terms: tuple[str, ...] = ()
     semantic_query: str = ""
-    query_intent: Literal["keyword", "semantic", "hybrid", "multi_hop", "chitchat"] = "hybrid"
+    sub_queries: tuple[str, ...] = ()
+    query_intent: Literal[
+        "keyword", "semantic", "hybrid", "multi_hop", "temporal", "evolution", "chitchat"
+    ] = "hybrid"
     protected_entities: tuple[str, ...] = ()
     retained_entities: tuple[str, ...] = ()
     dropped_entities: tuple[str, ...] = ()

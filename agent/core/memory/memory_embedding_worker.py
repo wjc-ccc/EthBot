@@ -147,6 +147,7 @@ class MemoryEmbeddingWorker:
                             }
                         ),
                         expected_revision=current.revision,
+                        now=current.updated_at,
                     )
                     stored += 1
                     results.append(dict(card_id=old.card_id, status="updated", dimensions=len(vector)))

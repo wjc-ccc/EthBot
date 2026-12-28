@@ -20,9 +20,9 @@ from .retrieval_terms import _contains, _terms
 
 logger = logging.getLogger(__name__)
 
-REWRITE_VERSION = "memory-rewrite-v1"
+REWRITE_VERSION = "memory-rewrite-v2"
 
-_REFERENCE_RE = re.compile(r"\b(?:card|message|tool|document|manual):[A-Za-z0-9_.:-]+\b", re.IGNORECASE)
+_REFERENCE_RE = re.compile(r"\b(?:card|message|tool|document|manual|scene):[A-Za-z0-9_.:-]+\b", re.IGNORECASE)
 _CODE_ENTITY_RE = re.compile(
     r"(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./-]*[/_.-][A-Za-z0-9_./-]+|\b[A-Z]{2,}[A-Z0-9_-]{1,}\b|\b(?:v\d+(?:\.\d+)*|\d+\.\d+(?:\.\d+)*)\b"
 )
@@ -43,6 +43,29 @@ _CROSS_PROJECT_CUES = (
     "统一梳理",
     "一起汇总",
     "分别",
+)
+
+_TEMPORAL_PATTERNS = (
+    re.compile(
+        r"\b(?:when\s+did|what\s+date|what\s+year|what\s+month|how\s+long\s+ago|how\s+many\s+(?:days|weeks|months|years)|which\s+(?:came|happened)\s+first|before\s+or\s+after|chronological|timeline|earliest\s+to\s+latest|latest\s+to\s+earliest|order\s+of\s+the)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?:什么时候|哪一天|哪天|哪年|哪个月|多久以前|隔了多久|先后顺序|时间线|从早到晚)"),
+)
+
+_EVOLUTION_PATTERNS = (
+    re.compile(
+        r"\b(?:used\s+to|stopped\s+\w+ing|stepped\s+back|changed\s+my\s+mind|shifted\s+from|switched\s+from|why\s+did\s+(?:i|you)\s+(?:stop|switch|change|update|leave|step\s+back)|preference\s+evolution|previous(?:ly)?\s+(?:update|prefer|like|enjoy)|reason(?:s)?\s+behind)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?:以前喜欢|之前喜欢|为什么改|为何放弃|偏好变化|偏好演化|演变过程|之前为什么|更新原因)"),
+)
+
+_MULTI_HOP_EN_PATTERNS = (
+    re.compile(
+        r"\b(?:how\s+many\b|in\s+total|altogether|list\s+all|both\s+\w+\s+and|compare|difference\s+between|all\s+the\s+\w+\s+(?:i|she|he|they)|what\s+activities|what\s+attributes|what\s+personality\s+traits)\b",
+        re.IGNORECASE,
+    ),
 )
 
 _CHITCHAT_PATTERNS = (
@@ -120,16 +143,53 @@ def _detect_cross_project(query: str, mentioned_subjects: Sequence[str]) -> bool
 
 
 def _detect_intent(query: str, *, is_cross_project: bool, has_exact_ref: bool) -> str:
-    if has_exact_ref or _CODE_ENTITY_RE.search(query):
+    if has_exact_ref:
         return "multi_hop" if is_cross_project else "keyword"
     if any(pattern.search(query.strip()) for pattern in _CHITCHAT_PATTERNS):
         return "chitchat"
-    if is_cross_project:
+    if any(pattern.search(query) for pattern in _EVOLUTION_PATTERNS):
+        return "evolution"
+    if any(pattern.search(query) for pattern in _TEMPORAL_PATTERNS):
+        return "temporal"
+    if _CODE_ENTITY_RE.search(query):
+        return "multi_hop" if is_cross_project else "keyword"
+    if is_cross_project or any(pattern.search(query) for pattern in _MULTI_HOP_EN_PATTERNS):
         return "multi_hop"
     # 纯口语或无明显 ASCII 实体时归为 hybrid/semantic
     if any(cue in query for cue in ("怎么", "如何", "怎么办", "怎么修", "推荐")):
         return "semantic"
     return "hybrid"
+
+
+def _extract_sub_queries(query: str, mentioned_subjects: Sequence[str], lexical_terms: Sequence[str]) -> tuple[str, ...]:
+    """对多跳/多主体/复合长问句提取最多 3 条高聚焦子查询，提升跨会话召回率。"""
+    subs: list[str] = []
+    seen: set[str] = {query.strip().casefold()}
+
+    def add(q: str) -> None:
+        cleaned = " ".join(q.split()).strip(" ?？.,，;；")
+        if len(cleaned) >= 4 and cleaned.casefold() not in seen and len(subs) < 3:
+            seen.add(cleaned.casefold())
+            subs.append(cleaned)
+
+    # 1. 多主体对比/聚合查询：为每个主体生成独立聚焦子查询
+    if len(mentioned_subjects) >= 2:
+        topic_terms = [t for t in lexical_terms if all(t.casefold() != s.casefold() for s in mentioned_subjects)][:5]
+        topic_str = " ".join(topic_terms)
+        for subj in mentioned_subjects[:3]:
+            add(f"{subj} {topic_str}".strip())
+
+    # 2. 多句复合问句（如 PersonaMem 长陈述 + 提问，或含并列从句的 LongMemEval 题）
+    sentences = [s.strip() for s in re.split(r"[.?!。？！\n]+", query) if len(s.strip()) >= 12]
+    if len(sentences) >= 2:
+        for sent in sentences[:3]:
+            add(sent)
+
+    # 3. 高信息密度核心词串兜底（过滤长问句修饰语）
+    if len(lexical_terms) >= 5 and not subs:
+        add(" ".join(lexical_terms[:8]))
+
+    return tuple(subs)
 
 
 def _extract_json_object(raw: str) -> dict | None:
@@ -286,6 +346,7 @@ class MemoryQueryRewriter:
             semantic = query
 
         intent = _detect_intent(query, is_cross_project=is_cross, has_exact_ref=False)
+        sub_queries = _extract_sub_queries(query, mentioned, combined_terms)
         return MemoryQueryRewriteItem(
             mode="rule",
             version=self.version,
@@ -293,6 +354,7 @@ class MemoryQueryRewriter:
             rewritten_query=rewritten,
             lexical_terms=tuple(combined_terms),
             semantic_query=semantic,
+            sub_queries=sub_queries,
             query_intent=intent,
             protected_entities=protected,
             retained_entities=protected,
@@ -325,14 +387,15 @@ class MemoryQueryRewriter:
 
         sys_prompt = (
             "你是记忆检索 Query 改写器。任务：将用户口语或中英混合问题改写为高召回、低噪声的检索表达，"
-            "必须严格保留所有给定 protected_entities（项目名、路径、错误码、版本号、标识符），严禁凭空编造不存在的项目名。\n"
+            "必须严格保留所有给定 protected_entities（项目名、人名、路径、错误码、版本号、标识符），严禁凭空编造不存在的实体。\n"
             "重要约束：semantic_query 必须保持客观、纯净的主题表述，严禁在句首或句尾添加“查询/查找/检索/获取/记录/信息/详情”等元动作模板词，"
             "如果原问题本身已经清晰或涉及未知外部事物，应尽量贴近原问题语义，不要强行向记忆系统词汇靠拢。\n"
             "只输出严格 JSON：\n"
             '{"rewritten_query": "保留全部关键实体的规范检索句", '
             '"semantic_query": "不含元动作模板词的纯净语义表述", '
-            '"lexical_terms": ["3到8个高区分度中英技术关键词"], '
-            '"query_intent": "keyword|semantic|hybrid|multi_hop|chitchat", '
+            '"sub_queries": ["多跳/跨会话/复合问题可选拆出1-3条聚焦子查询，简单题返回空数组"], '
+            '"lexical_terms": ["3到8个高区分度中英关键词"], '
+            '"query_intent": "keyword|semantic|hybrid|multi_hop|temporal|evolution|chitchat", '
             '"is_cross_project": true/false}'
         )
         user_payload = json.dumps(
@@ -361,6 +424,8 @@ class MemoryQueryRewriter:
             semantic = str(parsed.get("semantic_query") or rewritten).strip()
             raw_terms = parsed.get("lexical_terms")
             llm_terms = [str(t).strip() for t in raw_terms if str(t).strip()] if isinstance(raw_terms, list) else []
+            raw_subs = parsed.get("sub_queries")
+            llm_subs = [str(s).strip() for s in raw_subs if str(s).strip()] if isinstance(raw_subs, list) else []
 
             # 实体保护校验：若 LLM 丢失任何保护实体，强制补回以确保 100% 实体留存。
             combined_check = f"{rewritten} {semantic} {' '.join(llm_terms)}".casefold()
@@ -386,12 +451,13 @@ class MemoryQueryRewriter:
                         seen.add(tok.casefold())
                         merged_terms.append(tok)
 
+            merged_subs = list(dict.fromkeys([*llm_subs, *rule_view.sub_queries]))[:3]
             raw_intent = str(parsed.get("query_intent") or "").strip().lower()
-            intent = (
-                raw_intent
-                if raw_intent in {"keyword", "semantic", "hybrid", "multi_hop", "chitchat"}
-                else rule_view.query_intent
-            )
+            valid_intents = {"keyword", "semantic", "hybrid", "multi_hop", "temporal", "evolution", "chitchat"}
+            intent = raw_intent if raw_intent in valid_intents else rule_view.query_intent
+            # 若规则明确检测到时间线或偏好演化意图，优先保留专用路由
+            if rule_view.query_intent in {"temporal", "evolution"} and intent not in {"temporal", "evolution"}:
+                intent = rule_view.query_intent
             # 只有原 query 实际提及已知项目才纳入主体路由，避免改写发散误触发单项目隔离。
             mentioned = base_mentioned
             is_cross = bool(parsed.get("is_cross_project")) or base_cross
@@ -405,6 +471,7 @@ class MemoryQueryRewriter:
                 rewritten_query=rewritten,
                 lexical_terms=tuple(merged_terms),
                 semantic_query=semantic,
+                sub_queries=tuple(merged_subs),
                 query_intent=intent,
                 protected_entities=protected,
                 retained_entities=retained,

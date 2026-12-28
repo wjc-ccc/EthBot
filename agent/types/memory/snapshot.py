@@ -84,6 +84,7 @@ class MemorySnapshot(BaseModel):
     pinned_preferences: tuple[ExperienceEntry, ...] = ()
     scene_entries: tuple[MemorySceneItem, ...] = ()
     experience_entries: tuple[ExperienceEntry, ...] = ()
+    episode_entries: tuple[ExperienceEntry, ...] = ()
     inline_project_doc_max_chars: int = Field(default=1600, exclude=True)
     trace_steps: tuple[MemoryStep, ...] = Field(default=(), exclude=True)
     prompts: PromptConfig = Field(default_factory=PromptConfig, exclude=True)
@@ -166,16 +167,23 @@ class MemorySnapshot(BaseModel):
         return prompt + "\n</memory-context>"
 
     def render_experience(self) -> str | None:
-        from agent.core.memory.experience_rendering import experience_block, facts_block
-        if not self.experience_entries:
+        from agent.core.memory.experience_rendering import (
+            episodes_block,
+            experience_block,
+            facts_block,
+        )
+        if not self.experience_entries and not self.episode_entries:
             return None
         facts = [entry.render() for entry in self.experience_entries if entry.kind != "reusable_experience"]
         experiences = [entry.render() for entry in self.experience_entries if entry.kind == "reusable_experience"]
+        episodes = [entry.render() for entry in self.episode_entries]
         blocks = []
         if facts:
             blocks.append(facts_block(facts, note=self.prompts.memory_facts_note))
         if experiences:
             blocks.append(experience_block(experiences, note=self.prompts.memory_experience_note))
+        if episodes:
+            blocks.append(episodes_block(episodes, note=self.prompts.memory_episodes_note))
         return "\n\n".join(blocks) if blocks else None
 
     def render(self) -> tuple[ContextBlock, ...]:

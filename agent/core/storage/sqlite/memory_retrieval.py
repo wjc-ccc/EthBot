@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from datetime import datetime, timezone
 import hashlib
 import json
 import logging
@@ -14,6 +15,7 @@ from agent.core.memory.experience_rendering import (
     card_maturity,
     card_references,
     card_text,
+    episodes_block,
     experience_entry,
     persona_block,
     preferences_block,
@@ -122,6 +124,7 @@ class MemoryRetriever:
         if not is_personal_scope(scope) or limit <= 0 or max_chars <= 0:
             return ()
         from .memory_store import query_user_memories
+        from agent.core.prompt.renderers import render_card_compact
 
         where = (
             "scope_key=? AND kind='profile' AND status='active' "
@@ -136,7 +139,7 @@ class MemoryRetriever:
         for card in candidates:
             if len(selected_hits) >= limit:
                 break
-            content = self._experience_text(card)
+            content = render_card_compact(card)
             reason = "L3常驻用户画像"
             entry_text = experience_entry("card:" + card.card_id, reason, content)
             trial_block = persona_block([*rendered_entries, entry_text], note=block_note)
@@ -156,28 +159,40 @@ class MemoryRetriever:
         max_chars: int | None = None,
         note: str | None = None,
     ) -> tuple[MemorySearchHit, ...]:
-        """选择当前个人身份下的全局稳定偏好（仅 active 且 subject 为 user/assistant）。"""
+        """选择当前个人身份下的全局稳定偏好与演化轨迹（仅 active 且 subject 为 user/assistant）。"""
         self._require_scope(scope)
         limit = self.context_config.pinned_preference_limit if limit is None else limit
         max_chars = self.context_config.pinned_preference_max_chars if max_chars is None else max_chars
         if not is_personal_scope(scope) or limit <= 0 or max_chars <= 0:
             return ()
         from .memory_store import query_user_memories
+        from agent.core.prompt.renderers import render_card_compact
 
         where = (
             "scope_key=? AND kind='stable_preference' AND status='active' "
             "AND json_extract(payload_json, '$.subject') IN ('user', 'assistant') "
             "ORDER BY updated_at DESC, card_id ASC"
         )
+        sup_where = (
+            "scope_key=? AND kind='stable_preference' AND status='superseded' "
+            "ORDER BY updated_at ASC, card_id ASC"
+        )
         with self.db.read() as conn:
             candidates = query_user_memories(conn, where, (scope.storage_key,))
+            superseded_prefs = query_user_memories(conn, sup_where, (scope.storage_key,))
+        sup_by_slot: dict[str, list[str]] = {}
+        for old_card in superseded_prefs:
+            if old_card.slot_key:
+                sup_by_slot.setdefault(old_card.slot_key, []).append(card_text(old_card))
+
         block_note = PromptConfig().memory_preferences_note if note is None else note
         selected_hits: list[MemorySearchHit] = []
         rendered_entries: list[str] = []
         for card in candidates:
             if len(selected_hits) >= limit:
                 break
-            content = self._experience_text(card)
+            evo = tuple(sup_by_slot.get(card.slot_key or "", ()))
+            content = render_card_compact(card, superseded_contents=evo)
             reason = "常驻全局偏好"
             entry_text = experience_entry("card:" + card.card_id, reason, content)
             trial_block = preferences_block([*rendered_entries, entry_text], note=block_note)
@@ -197,7 +212,7 @@ class MemoryRetriever:
         max_chars: int | None = None,
         note: str | None = None,
     ) -> tuple[MemorySceneItem, ...]:
-        """按项目/场景 subject 实时聚合 L2 紧凑目录，零异步漂移且严格受预算约束。"""
+        """按项目/人物/话题实时聚合 L2 紧凑目录与演化摘要，零异步漂移且严格受预算约束。"""
         self._require_scope(scope)
         limit = self.context_config.scene_index_limit if limit is None else limit
         max_chars = self.context_config.scene_index_max_chars if max_chars is None else max_chars
@@ -206,27 +221,53 @@ class MemoryRetriever:
         from .memory_store import query_user_memories
 
         where = (
-            "scope_key=? AND status='active' "
-            "AND kind IN ('ongoing_fact', 'reusable_experience') "
+            "scope_key=? AND status IN ('active', 'superseded') "
             "ORDER BY updated_at DESC, card_id ASC"
         )
         with self.db.read() as conn:
-            cards = query_user_memories(conn, where, (scope.storage_key,))
+            all_cards = query_user_memories(conn, where, (scope.storage_key,))
+
+        active_cards = [c for c in all_cards if c.status.value == "active"]
+        superseded_cards = [c for c in all_cards if c.status.value == "superseded"]
 
         grouped: dict[str, list[UserMemoryItem]] = {}
-        for card in cards:
+        superseded_by_subject: dict[str, list[UserMemoryItem]] = {}
+        for card in active_cards:
+            if card.kind not in (UserCardKind.ONGOING_FACT, UserCardKind.REUSABLE_EXPERIENCE):
+                continue
             subject = str(card.payload.get("subject") or "").strip()
             if not subject or subject in {"user", "assistant"}:
                 continue
             grouped.setdefault(subject, []).append(card)
+        for card in superseded_cards:
+            subject = str(card.payload.get("subject") or "").strip()
+            if subject:
+                superseded_by_subject.setdefault(subject, []).append(card)
+
+        # 纯个人场景（无独立项目/第三方实体时）按用户主题域聚合成 L2 个人场景索引
+        if not grouped and active_cards:
+            user_facts = [
+                c
+                for c in active_cards
+                if c.kind in (UserCardKind.ONGOING_FACT, UserCardKind.STABLE_PREFERENCE)
+                and str(c.payload.get("subject") or "").strip() in {"user", "assistant", ""}
+            ]
+            for card in user_facts:
+                attr = str(card.payload.get("attribute") or "").strip()
+                domain = attr.split("_", 1)[0] if "_" in attr else (attr or "general")
+                grouped.setdefault(domain, []).append(card)
 
         if not grouped:
             return ()
 
-        # 按最新活跃时间降序构建各项目 L2 场景条目
+        # 按最新活跃时间与卡片热度降序构建 L2 场景条目
         ordered_subjects = sorted(
             grouped.keys(),
-            key=lambda s: (-max((_timestamp(c.updated_at) for c in grouped[s]), default=0.0), s),
+            key=lambda s: (
+                -max((_timestamp(c.updated_at) for c in grouped[s]), default=0.0),
+                -len(grouped[s]),
+                s,
+            ),
         )
         block_note = PromptConfig().memory_scenes_note if note is None else note
         selected_scenes: list[MemorySceneItem] = []
@@ -237,6 +278,7 @@ class MemoryRetriever:
             items = grouped[subject]
             fact_items = [c for c in items if c.kind is not UserCardKind.REUSABLE_EXPERIENCE]
             exp_items = [c for c in items if c.kind is UserCardKind.REUSABLE_EXPERIENCE]
+            sup_items = superseded_by_subject.get(subject, [])
             topics: list[str] = []
             for card in items:
                 topic = str(card.payload.get("attribute") or "").strip()
@@ -246,7 +288,8 @@ class MemoryRetriever:
                     topics.append(topic)
                 if len(topics) >= 5:
                     break
-            summary = "涵盖 " + "、".join(topics) if topics else "项目相关记忆"
+            summary = "涵盖 " + "、".join(topics) if topics else "场景相关记忆"
+            evo_note = f"演化：含 {len(sup_items)} 条历史更替" if sup_items else ""
             latest_ts = max(
                 (c.updated_at for c in items if c.updated_at is not None),
                 default=None,
@@ -256,7 +299,9 @@ class MemoryRetriever:
                 subject=subject,
                 fact_count=len(fact_items),
                 experience_count=len(exp_items),
+                superseded_count=len(sup_items),
                 summary=summary[:90],
+                evolution_note=evo_note,
                 card_ids=tuple(c.card_id for c in items[:6]),
                 updated_at=latest_ts,
             )
@@ -374,7 +419,7 @@ class MemoryRetriever:
         return hits, candidates, trace.rewrite.lexical_terms or _terms(query, config=self.config)
 
     def _embed_queries(self, texts: list[str]) -> list[tuple[float, ...] | None]:
-        """带进程内线程安全 LRU 缓存的查询向量计算，减少重复查询远程延迟。"""
+        """带进程内线程安全 LRU 缓存的分批查询向量计算，防止大批量超限并减少远程延迟。"""
         if self._embedding is None or not texts:
             return [None for _ in texts]
         model_name = str(getattr(self._embedding, "model", "") or "")
@@ -398,19 +443,24 @@ class MemoryRetriever:
             missing_texts = list(texts)
 
         if missing_texts:
-            try:
-                vectors = self._embedding.embed_batch(missing_texts)
-                if len(vectors) == len(missing_texts):
-                    for idx, text, vec in zip(missing_indices, missing_texts, vectors):
-                        vec_tuple = tuple(float(v) for v in vec)
-                        results[idx] = vec_tuple
-                        if self.config.query_embedding_cache_size > 0 and model_name:
-                            with self._query_vec_lock:
-                                self._query_vec_cache[(model_name, text)] = vec_tuple
-                                if len(self._query_vec_cache) > self.config.query_embedding_cache_size:
-                                    self._query_vec_cache.popitem(last=False)
-            except Exception:
-                logger.warning("在线查询向量计算失败，已平滑降级纯 BM25")
+            batch_size = max(1, int(getattr(self._embedding, "batch_size", 16) or 16))
+            for start in range(0, len(missing_texts), batch_size):
+                chunk_texts = missing_texts[start : start + batch_size]
+                chunk_indices = missing_indices[start : start + batch_size]
+                try:
+                    vectors = self._embedding.embed_batch(chunk_texts)
+                    if len(vectors) == len(chunk_texts):
+                        for idx, text, vec in zip(chunk_indices, chunk_texts, vectors):
+                            vec_tuple = tuple(float(v) for v in vec)
+                            results[idx] = vec_tuple
+                            if self.config.query_embedding_cache_size > 0 and model_name:
+                                with self._query_vec_lock:
+                                    self._query_vec_cache[(model_name, text)] = vec_tuple
+                                    if len(self._query_vec_cache) > self.config.query_embedding_cache_size:
+                                        self._query_vec_cache.popitem(last=False)
+                except Exception:
+                    logger.warning("在线查询向量计算失败，已平滑降级纯 BM25")
+                    break
         return results
 
     def _filter_cards(
@@ -421,16 +471,26 @@ class MemoryRetriever:
         rewrite: MemoryQueryRewriteItem,
         excluded_ids: set[str],
         allow_disabled: bool = False,
+        allow_superseded: bool = False,
     ) -> tuple[list[UserMemoryItem], dict[str, MemoryFilterDecisionItem], set[str]]:
-        """阶段 4：显式可审计过滤链（状态、常驻去重、单/跨项目精细主体路由）。"""
+        """阶段 4：显式可审计过滤链（状态、演化放行、常驻去重、单/跨项目精细主体路由）。"""
+        def _status_allowed(status_val: str) -> bool:
+            if status_val == "active":
+                return True
+            if allow_disabled and status_val == "disabled":
+                return True
+            if allow_superseded and status_val == "superseded":
+                return True
+            return False
+
         active_pool = [
             c
             for c in all_cards
-            if (c.status.value == "active" or (allow_disabled and c.status.value == "disabled"))
+            if _status_allowed(c.status.value)
             and c.card_id not in excluded_ids
         ]
 
-        # 识别 query 中显式提及的项目主体集合（单项目严格隔离，跨项目对比放行所涉项目）。
+        # 识别 query 中显式提及的项目/实体主体集合（单主体严格隔离，多主体对比放行所涉主体）。
         requested_subjects: set[str] = set()
         for subject in rewrite.mentioned_subjects:
             if subject and subject not in {"user", "assistant"}:
@@ -446,15 +506,13 @@ class MemoryRetriever:
 
         for card in all_cards:
             ref = f"card:{card.card_id}"
-            status_ok = card.status.value == "active" or (
-                allow_disabled and card.status.value == "disabled"
-            )
+            status_ok = _status_allowed(card.status.value)
             pinned_ok = card.card_id not in excluded_ids
             subject = card.payload.get("subject")
             subject_ok = True
             if requested_subjects:
-                # 若明确点名 1 个或多个项目（含跨项目对比 A 和 B），只保留被点名项目与全局卡；
-                # 跨项目汇总且未点名具体项目时 requested_subjects 为空，自动放行全部项目。
+                # 若明确点名 1 个或多个项目/人物（含跨项目对比 A 和 B），只保留被点名主体与全局卡；
+                # 跨项目汇总且未点名具体主体时 requested_subjects 为空，自动放行全部主体。
                 subject_ok = (
                     not subject
                     or subject in requested_subjects
@@ -519,15 +577,42 @@ class MemoryRetriever:
                 rewrite=effective_rewrite,
                 excluded_ids=set(),
                 allow_disabled=True,
+                allow_superseded=effective_rewrite.query_intent in {"evolution", "temporal"},
             )
         if not allowed:
             return [], {}
 
-        # Stage 5a: BM25 召回（纯相关性排序，不强行用实体覆盖排名）
+        # Stage 5a: BM25 召回（纯相关性排序；若 Stage 4 已按显式主体过滤且仍有非主体检索词，剥离主体名避免同主体无关卡靠名字刷高 BM25）
+        bm25_query = query
+        requested_subjs = {
+            s.casefold()
+            for s in effective_rewrite.mentioned_subjects
+            if s and s not in {"user", "assistant"}
+        }
+        if requested_subjs:
+            stripped = query
+            for subj in effective_rewrite.mentioned_subjects:
+                if subj and subj not in {"user", "assistant"}:
+                    stripped = re.sub(
+                        r"(?<![A-Za-z0-9_])" + re.escape(subj) + r"(?![A-Za-z0-9_])",
+                        " ",
+                        stripped,
+                        flags=re.IGNORECASE,
+                    )
+            if _terms(stripped, config=self.config):
+                bm25_query = stripped
+
+        extra_bm25_terms: list[str] = []
+        if effective_rewrite.mode != "off":
+            extra_bm25_terms.extend(effective_rewrite.lexical_terms)
+            for sq in effective_rewrite.sub_queries[:3]:
+                extra_bm25_terms.extend(_terms(sq, config=self.config))
+        if requested_subjs and bm25_query != query:
+            extra_bm25_terms = [t for t in extra_bm25_terms if t.casefold() not in requested_subjs]
         bm25_ranked = self._index.rank(
             allowed,
-            query,
-            extra_terms=effective_rewrite.lexical_terms if effective_rewrite.mode != "off" else (),
+            bm25_query,
+            extra_terms=tuple(dict.fromkeys(extra_bm25_terms)),
             apply_subject_filter=False,
             prioritize_entity=False,
         )
@@ -538,7 +623,7 @@ class MemoryRetriever:
         }
         max_bm25 = max((score for _, score in bm25_top), default=0.0)
 
-        # Stage 5b: 语义向量召回（支持原 query 与改写语义句多查询取最大值）
+        # Stage 5b: 语义向量召回（支持原 query、改写语义句与多跳子查询多路取最大值）
         vec_map: dict[str, tuple[int, float]] = {}
         raw_vector_scores: dict[str, float] = {}
         if self._embedding is not None:
@@ -550,12 +635,16 @@ class MemoryRetriever:
             ]
             if cached:
                 query_texts = [query]
-                if (
-                    effective_rewrite.mode != "off"
-                    and effective_rewrite.semantic_query
-                    and effective_rewrite.semantic_query.strip() != query.strip()
-                ):
-                    query_texts.append(effective_rewrite.semantic_query.strip())
+                if effective_rewrite.mode != "off":
+                    if (
+                        effective_rewrite.semantic_query
+                        and effective_rewrite.semantic_query.strip() != query.strip()
+                    ):
+                        query_texts.append(effective_rewrite.semantic_query.strip())
+                    for sq in effective_rewrite.sub_queries[:3]:
+                        sq_clean = sq.strip()
+                        if sq_clean and sq_clean not in query_texts:
+                            query_texts.append(sq_clean)
                 query_vectors = [vec for vec in self._embed_queries(query_texts) if vec is not None]
                 if query_vectors:
                     vec_hits: list[tuple[UserMemoryItem, float]] = []
@@ -578,13 +667,17 @@ class MemoryRetriever:
                         for rank, (card, sim) in enumerate(vec_top, 1)
                     }
 
-        # Stage 6: 透明融合（保留融合方法、权重参数、单路贡献分与名次）
+        # Stage 6: 透明融合（意图自适应权重 + 保留完整参数、单路贡献分与名次）
         by_id = {card.card_id: card for card in allowed}
         merged_ids = set(bm25_map) | set(vec_map)
         use_hybrid = bool(vec_map)
         rrf_k = self.config.rrf_k
-        bm25_weight = self.config.bm25_weight
-        vector_weight = self.config.vector_weight
+        if effective_rewrite.query_intent == "keyword":
+            bm25_weight = max(self.config.bm25_weight, 1.3)
+            vector_weight = min(self.config.vector_weight, 1.3)
+        else:
+            bm25_weight = self.config.bm25_weight
+            vector_weight = self.config.vector_weight
         fusion_method = self.config.fusion_method if use_hybrid else "bm25_only"
         fusion_params = {
             "rrf_k": rrf_k,
@@ -593,6 +686,7 @@ class MemoryRetriever:
             "vector_weight": vector_weight,
             "vector_min_similarity": self.config.vector_min_similarity,
             "entity_match_boost": self.config.entity_match_boost,
+            "query_intent": effective_rewrite.query_intent,
         }
 
         ranked: list[tuple[UserMemoryItem, dict]] = []
@@ -706,15 +800,15 @@ class MemoryRetriever:
 
         config = self._experience_config
         if exclude_card_ids is None:
-            excluded = {
-                hit.card_id
-                for hit in (*self.pinned_profiles(scope), *self.pinned_preferences(scope))
-                if hit.card_id
-            }
+            pinned_hits = (*self.pinned_profiles(scope), *self.pinned_preferences(scope))
+            excluded = {hit.card_id for hit in pinned_hits if hit.card_id}
         else:
             excluded = {cid for cid in exclude_card_ids if cid}
 
         cards = list(self._cards(scope))
+        pinned_slot_keys = {
+            c.slot_key for c in cards if c.card_id in excluded and c.slot_key
+        }
         known_subjects = tuple(
             sorted(
                 {
@@ -727,12 +821,26 @@ class MemoryRetriever:
             )
         )
         rewrite = self._rewriter.rewrite(query, known_subjects=known_subjects)
+        allow_superseded = rewrite.query_intent in {"evolution", "temporal"}
+        if allow_superseded:
+            all_cards = list(self._cards(scope, include_superseded=True))
+            # L3 常驻偏好/画像已内联渲染演化前轨迹，避免同槽位旧版本重复灌入 L1 造成语义干扰
+            cards = [
+                c
+                for c in all_cards
+                if not (
+                    c.status.value == "superseded"
+                    and c.slot_key
+                    and c.slot_key in pinned_slot_keys
+                )
+            ]
         allowed, filter_decisions, _ = self._filter_cards(
             cards,
             query,
             rewrite=rewrite,
             excluded_ids=excluded,
             allow_disabled=False,
+            allow_superseded=allow_superseded,
         )
         query_terms = rewrite.lexical_terms or _terms(query, config=self.config)
 
@@ -854,10 +962,11 @@ class MemoryRetriever:
         # Stage 7 可插拔 Rerank（无外部模型时为直通，保持融合名次与得分不变）
         reranked_rows, _ = self._reranker.rerank(query, rows, top_n=limit)
 
-        # Stage 7/8 Top-N 与字符预算双重裁剪
+        # Stage 7/8 Top-N、相对相关度尾剪枝与字符预算三重裁剪
         hits: list[MemorySearchHit] = []
         recall_budget = self.context_config.recall_max_chars
         used_chars = 0
+        top_score = float(reranked_rows[0][1].get("score", 0.0)) if reranked_rows else 0.0
         for index, (card, row) in enumerate(reranked_rows, 1):
             # 同步写回原 explanation 字典，保持 explain_recall 与 trace_recall 完全一致
             target_row = next(r for r in explanations if r["card_id"] == card.card_id)
@@ -871,6 +980,29 @@ class MemoryRetriever:
             )
             if len(hits) >= limit:
                 target_row["exclusion_reason"] = "limit"
+                continue
+            # 超过核心 Top-4 的扩展槽位剪枝弱相关纯 BM25 单泛词低余弦噪声（须同时满足相对得分 < 0.42x，绝不误剪有效语义向量、实体匹配或 PersonaMem 尾卡）
+            if (
+                len(hits) >= 4
+                and top_score > 0
+                and target_row["score"] < top_score * 0.42
+                and target_row["vector_rank"] is None
+                and not target_row["matched_entity"]
+                and len(target_row["matched_terms"]) <= 1
+                and target_row["vector_score"] is not None
+                and target_row["vector_score"] < self.config.vector_min_similarity - 0.03
+            ):
+                target_row["exclusion_reason"] = "tail_relevance_cutoff"
+                continue
+            if (
+                len(hits) >= 5
+                and rewrite.query_intent not in {"multi_hop", "temporal", "evolution"}
+                and top_score > 0
+                and target_row["score"] < top_score * 0.48
+                and (target_row["bm25_rank"] is None or target_row["bm25_rank"] > 5)
+                and target_row["vector_rank"] is None
+            ):
+                target_row["exclusion_reason"] = "tail_relevance_cutoff"
                 continue
             content = self._experience_text(card)
             reason = self._match_reason(target_row["retrieval_mode"], target_row["matched_entity"])
@@ -912,6 +1044,471 @@ class MemoryRetriever:
             all_hits=tuple(hits),
         )
         return tuple(hits), ordered_explanations, trace
+
+    def recall_episodes(
+        self,
+        scope: IdentityScope,
+        query: str,
+        *,
+        limit: int | None = None,
+        max_chars: int | None = None,
+        exclude_session_id: str | None = None,
+        covered_card_texts: Iterable[str] = (),
+        covered_source_refs: Iterable[str] = (),
+        rewrite: MemoryQueryRewriteItem | None = None,
+    ) -> tuple[MemorySearchHit, ...]:
+        """L0+L1 协同历史对话片段召回：BM25 + 语义向量混合 RRF，按命中 Chunk 精准摘录、互补去重与防误触发门控。"""
+        self._require_scope(scope)
+        limit = self.context_config.episode_limit if limit is None else limit
+        max_chars = self.context_config.episode_max_chars if max_chars is None else max_chars
+        if not is_personal_scope(scope) or not query.strip() or limit <= 0 or max_chars <= 0:
+            return ()
+
+        effective_rewrite = rewrite or self._rewriter.rewrite(query)
+        if effective_rewrite.query_intent == "chitchat":
+            return ()
+
+        sql = (
+            "SELECT m.session_id, COALESCE(NULLIF(m.turn_id, ''), m.message_id) AS grp_id, "
+            "m.message_id, m.role, m.content_text, m.created_at, m.seq_id "
+            "FROM messages m JOIN sessions s ON s.session_id=m.session_id "
+            "WHERE s.scope_key=? AND m.role IN ('user','assistant') "
+            "AND COALESCE(m.source_type, '') != 'system_injected'"
+        )
+        args: list[object] = [scope.storage_key]
+        if exclude_session_id:
+            sql += " AND m.session_id != ?"
+            args.append(exclude_session_id)
+        sql += " ORDER BY m.created_at ASC, m.seq_id ASC"
+
+        with self.db.read() as conn:
+            rows = conn.execute(sql, tuple(args)).fetchall()
+        if not rows:
+            return ()
+
+        # 按 (session_id, turn_id) 聚合为完整对话轮次（保留 user + assistant 配对上下文与精确时间戳）
+        episodes_order: list[tuple[str, str]] = []
+        ep_buckets: dict[tuple[str, str], dict] = {}
+        for sess_id, grp_id, msg_id, role, content, created_at, _seq_id in rows:
+            text = (content or "").strip()
+            if not text:
+                continue
+            key = (str(sess_id), str(grp_id))
+            if key not in ep_buckets:
+                episodes_order.append(key)
+                ep_buckets[key] = {
+                    "session_id": str(sess_id),
+                    "ts_ms": int(created_at or 0),
+                    "user_msgs": [],
+                    "asst_msgs": [],
+                }
+            bucket = ep_buckets[key]
+            ts_val = int(created_at or 0)
+            if ts_val and (bucket["ts_ms"] == 0 or ts_val < bucket["ts_ms"]):
+                bucket["ts_ms"] = ts_val
+            if role == "user":
+                bucket["user_msgs"].append((str(msg_id), text))
+            else:
+                bucket["asst_msgs"].append((str(msg_id), text))
+
+        if not episodes_order:
+            return ()
+
+        episodes: list[dict] = []
+        chunks: list[MemoryChunkItem] = []
+        chunk_to_ep: dict[str, tuple[int, str, str]] = {}
+
+        for ep_idx, key in enumerate(episodes_order):
+            b = ep_buckets[key]
+            ts_ms = b["ts_ms"]
+            date_str = (
+                datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
+                if ts_ms > 0
+                else ""
+            )
+            u_joined = "\n".join(txt for _, txt in b["user_msgs"])
+            a_joined = "\n".join(txt for _, txt in b["asst_msgs"])
+            primary_u_id = b["user_msgs"][0][0] if b["user_msgs"] else b["asst_msgs"][0][0]
+            date_prefix = f"[{date_str}] " if (date_str and date_str not in u_joined[:32]) else ""
+            full_text_parts = []
+            if u_joined:
+                full_text_parts.append(f"{date_prefix}{u_joined}")
+            if a_joined:
+                full_text_parts.append(f"Assistant: {a_joined}")
+            full_text = "\n".join(full_text_parts)
+            # 向量编码文本：保留用户发言与关键助手内容（有界防超长）
+            if u_joined and a_joined:
+                embed_text = f"{date_prefix}{u_joined[:450]}\nAssistant: {a_joined[:450]}"
+            else:
+                embed_text = full_text[:900]
+
+            episodes.append(
+                {
+                    "ep_idx": ep_idx,
+                    "session_id": b["session_id"],
+                    "primary_msg_id": primary_u_id,
+                    "all_msg_refs": tuple(
+                        f"message:{mid}" for mid, _ in (*b["user_msgs"], *b["asst_msgs"])
+                    ),
+                    "ts_ms": ts_ms,
+                    "date_str": date_str,
+                    "u_msgs": b["user_msgs"],
+                    "a_msgs": b["asst_msgs"],
+                    "u_text": u_joined,
+                    "a_text": a_joined,
+                    "full_text": full_text,
+                    "embed_text": embed_text,
+                }
+            )
+            for mid, txt in b["user_msgs"]:
+                for ch in self._chunker.chunk_text(f"message:{mid}", "message", txt, heading_path=("user", date_str)):
+                    chunks.append(ch)
+                    chunk_to_ep[ch.chunk_id] = (ep_idx, mid, "user")
+            for mid, txt in b["asst_msgs"]:
+                for ch in self._chunker.chunk_text(f"message:{mid}", "message", txt, heading_path=("assistant", date_str)):
+                    chunks.append(ch)
+                    chunk_to_ep[ch.chunk_id] = (ep_idx, mid, "assistant")
+
+        # Path A: 双语 BM25 切片检索（融合改写扩展词与子查询）
+        extra_bm25_terms: list[str] = []
+        if effective_rewrite.mode != "off":
+            extra_bm25_terms.extend(effective_rewrite.lexical_terms)
+            for sq in effective_rewrite.sub_queries[:3]:
+                extra_bm25_terms.extend(_terms(sq, config=self.config))
+        query_terms = tuple(dict.fromkeys((*_terms(query, config=self.config), *extra_bm25_terms)))
+
+        bm25_ranked = self._index.rank_chunks(
+            chunks,
+            query,
+            extra_terms=tuple(dict.fromkeys(extra_bm25_terms)),
+        )
+        bm25_best: dict[int, tuple[float, MemoryChunkItem, str, str]] = {}
+        for ch, score in bm25_ranked:
+            ep_idx, mid, role = chunk_to_ep[ch.chunk_id]
+            if ep_idx not in bm25_best or score > bm25_best[ep_idx][0]:
+                bm25_best[ep_idx] = (float(score), ch, mid, role)
+        bm25_sorted = sorted(bm25_best.items(), key=lambda kv: (-kv[1][0], kv[0]))
+        cand_cap = max(self.config.rrf_candidate_limit, limit * 6)
+        bm25_map: dict[int, tuple[int, float]] = {
+            ep_idx: (rank, info[0])
+            for rank, (ep_idx, info) in enumerate(bm25_sorted[:cand_cap], 1)
+        }
+
+        # Path B: 语义向量召回（支持多跳子查询，大历史自动按 BM25+近因有界采样）
+        vec_map: dict[int, tuple[int, float]] = {}
+        raw_vec_scores: dict[int, float] = {}
+        if self._embedding is not None:
+            pool_limit = self.config.episode_vector_pool_limit
+            if len(episodes) <= pool_limit:
+                pool_indices = list(range(len(episodes)))
+            else:
+                bm25_pick = [ep_idx for ep_idx, _ in bm25_sorted[: pool_limit // 2]]
+                picked_set = set(bm25_pick)
+                recent_pick = [
+                    i for i in range(len(episodes) - 1, -1, -1) if i not in picked_set
+                ][: pool_limit - len(bm25_pick)]
+                pool_indices = [*bm25_pick, *recent_pick]
+
+            query_texts = [query]
+            if effective_rewrite.mode != "off":
+                if (
+                    effective_rewrite.semantic_query
+                    and effective_rewrite.semantic_query.strip() != query.strip()
+                ):
+                    query_texts.append(effective_rewrite.semantic_query.strip())
+                for sq in effective_rewrite.sub_queries[:3]:
+                    sq_clean = sq.strip()
+                    if sq_clean and sq_clean not in query_texts:
+                        query_texts.append(sq_clean)
+
+            q_vecs = [v for v in self._embed_queries(query_texts) if v is not None]
+            if q_vecs and pool_indices:
+                ep_texts = [episodes[i]["embed_text"] for i in pool_indices]
+                ep_vecs = self._embed_queries(ep_texts)
+                vec_hits: list[tuple[int, float]] = []
+                for ep_idx, ep_vec in zip(pool_indices, ep_vecs):
+                    if ep_vec is None:
+                        continue
+                    sims = [
+                        cosine_similarity(qv, ep_vec)
+                        for qv in q_vecs
+                        if len(qv) == len(ep_vec)
+                    ]
+                    if not sims:
+                        continue
+                    sim = max(sims)
+                    raw_vec_scores[ep_idx] = sim
+                    if sim >= self.config.episode_vector_min_similarity:
+                        vec_hits.append((ep_idx, sim))
+                vec_hits.sort(key=lambda pair: (-pair[1], pair[0]))
+                vec_map = {
+                    ep_idx: (rank, float(sim))
+                    for rank, (ep_idx, sim) in enumerate(vec_hits[:cand_cap], 1)
+                }
+
+        # 阶段 4/6 相关性门控 + Weighted RRF 融合
+        merged_indices = set(bm25_map) | set(vec_map)
+        if not merged_indices:
+            return ()
+
+        use_hybrid = bool(vec_map)
+        rrf_k = self.config.rrf_k
+        if effective_rewrite.query_intent == "keyword":
+            bm25_weight = max(self.config.bm25_weight, 1.3)
+            vector_weight = min(self.config.vector_weight, 1.3)
+        else:
+            bm25_weight = self.config.bm25_weight
+            vector_weight = self.config.vector_weight
+        has_protected = bool(effective_rewrite.protected_entities)
+
+        scored: list[tuple[float, float, int]] = []
+        for ep_idx in merged_indices:
+            ep = episodes[ep_idx]
+            bm_entry = bm25_map.get(ep_idx)
+            vc_entry = vec_map.get(ep_idx)
+            bm_rank = bm_entry[0] if bm_entry else None
+            vc_rank = vc_entry[0] if vc_entry else None
+            vc_score = vc_entry[1] if vc_entry else raw_vec_scores.get(ep_idx, 0.0)
+
+            matched_protected = any(
+                _contains(ep["full_text"], ent) for ent in effective_rewrite.protected_entities
+            )
+            matched_term_count = sum(1 for t in query_terms if _contains(ep["full_text"], t))
+
+            # 严格防误触发门控：避免未知外部实体或单泛词 BM25 噪声触发假阳性召回
+            if self._embedding is not None and raw_vec_scores:
+                if has_protected and not matched_protected and vc_score < max(0.50, self.config.episode_vector_min_similarity + 0.06):
+                    continue
+                if vc_rank is None:
+                    if not matched_protected and not (bm_rank is not None and bm_rank <= 10 and matched_term_count >= 2):
+                        continue
+            else:
+                if bm_rank is None or (not matched_protected and matched_term_count < 1):
+                    continue
+
+            if use_hybrid:
+                score = (
+                    (bm25_weight / (rrf_k + bm_rank)) if bm_rank is not None else 0.0
+                ) + (
+                    (vector_weight / (rrf_k + vc_rank)) if vc_rank is not None else 0.0
+                )
+            else:
+                score = bm_entry[1] if bm_entry else 0.0
+
+            if matched_protected:
+                score *= 1.0 + self.config.entity_match_boost
+            scored.append((score, float(vc_score), ep_idx))
+
+        if not scored:
+            return ()
+
+        scored.sort(key=lambda item: (-item[0], -item[1], -episodes[item[2]]["ts_ms"], item[2]))
+
+        # 软会话多样性重排（贪心乘性衰减 0.78^k）：
+        # 同一 session 已入选 k 条后，其后续轮次按 0.78^k 温和衰减——既让跨会话强相关证据（如不同日期的另一半价格）稳居前位，
+        # 又不至于让低分无关干扰会话挤掉同一会话内的高分修订/续写轮（如个性化更新后的表格或关键明细）。
+        remaining = list(scored)
+        session_selected_counts: dict[str, int] = {}
+        reordered: list[tuple[float, float, int]] = []
+        while remaining:
+            best_idx = 0
+            best_eff = -1.0
+            for idx_r, entry in enumerate(remaining):
+                sess_id = episodes[entry[2]]["session_id"]
+                cnt = session_selected_counts.get(sess_id, 0)
+                eff = entry[0] * (0.78 ** cnt)
+                if eff > best_eff:
+                    best_eff = eff
+                    best_idx = idx_r
+            picked = remaining.pop(best_idx)
+            sess_id = episodes[picked[2]]["session_id"]
+            session_selected_counts[sess_id] = session_selected_counts.get(sess_id, 0) + 1
+            reordered.append(picked)
+        scored = reordered
+
+        # 互补去重准备：已入上下文的 L1/L3 单张卡片若已完整覆盖该轮短对话信息，跳过重复注入
+        covered_ref_set = {r for r in covered_source_refs if r}
+        covered_term_sets = [
+            set(_terms(txt, config=self.config))
+            for txt in covered_card_texts
+            if txt and txt.strip()
+        ]
+        covered_blob = "\n".join(txt for txt in covered_card_texts if txt)
+
+        is_quant_query = bool(
+            re.search(
+                r"\b(?:how\s+much|how\s+many|budget|cost|price|allocat\w*|fee|rate|salary|spend|spent|save|saved|total|amount)\b|多少|预算|费用|价格|花了|省了",
+                query,
+                re.IGNORECASE,
+            )
+        )
+        quant_fig_re = re.compile(
+            r"\$\s*\d[\d,]*(?:\.\d+)?|\b\d[\d,]*(?:\.\d+)?\s*(?:usd|dollars?|euros?|pounds?|hours?|mins?|minutes?|days?|weeks?|months?|years?|%|元|美元|小时|天)\b",
+            re.IGNORECASE,
+        )
+        quant_section_re = re.compile(
+            r"(?:budget|cost|price|fee|total|allocat\w*|预算|费用|价格)\s*[:：]?",
+            re.IGNORECASE,
+        )
+
+        def _chunk_window(full_str: str, matched_chunk: MemoryChunkItem | None, cap: int) -> str:
+            if len(full_str) <= cap:
+                return full_str
+            if matched_chunk is not None and matched_chunk.content:
+                ch_text = " ".join(matched_chunk.content.split())
+                if len(ch_text) <= cap:
+                    center_start = max(0, matched_chunk.offset - max(0, (cap - len(matched_chunk.content)) // 2))
+                    center_end = min(len(full_str), center_start + cap)
+                    primary = ("…" if center_start else "") + " ".join(full_str[center_start:center_end].split()) + ("…" if center_end < len(full_str) else "")
+                else:
+                    primary = _excerpt(ch_text, query_terms, limit=cap, leading_chars=120)
+            else:
+                primary = _excerpt(full_str, query_terms, limit=cap, leading_chars=120)
+
+            # 数值/预算类长回复双窗兜底：若标题/导语命中段不含金额或数量，但正文后段存在预算/金额段落，采用双窗拼接确保关键数值不被截断
+            if is_quant_query and not quant_fig_re.search(primary) and cap >= 260:
+                best_pos: int | None = None
+                best_rank = -1
+                for m in quant_fig_re.finditer(full_str):
+                    pos = m.start()
+                    win = full_str[max(0, pos - 120) : min(len(full_str), pos + 120)]
+                    rank = 2 if "$" in m.group(0) else 1
+                    if quant_section_re.search(win):
+                        rank += 3
+                    rank += sum(1 for t in query_terms if _contains(win, t))
+                    if rank > best_rank:
+                        best_rank = rank
+                        best_pos = pos
+                if best_pos is not None:
+                    head_cap = max(120, int(cap * 0.42))
+                    tail_cap = max(120, cap - head_cap - 12)
+                    head_snip = primary[:head_cap].rstrip() + "…"
+                    q_start = max(0, best_pos - int(tail_cap * 0.45))
+                    q_end = min(len(full_str), q_start + tail_cap)
+                    q_snip = ("…" if q_start else "") + " ".join(full_str[q_start:q_end].split()) + ("…" if q_end < len(full_str) else "")
+                    return f"{head_snip}\n[...]\n{q_snip}"
+            return primary
+
+        snippet_cap = self.config.episode_snippet_chars
+        block_note = PromptConfig().memory_episodes_note
+        chosen: list[tuple[int, MemorySearchHit, str]] = []
+        rendered_entries: list[str] = []
+
+        for score, _vc_score, ep_idx in scored:
+            if len(chosen) >= limit:
+                break
+            ep = episodes[ep_idx]
+            bm_info = bm25_best.get(ep_idx)
+            ref_msg_id = ep["primary_msg_id"]
+            matched_role = "user"
+            matched_chunk: MemoryChunkItem | None = None
+            if bm_info is not None:
+                matched_chunk = bm_info[1]
+                if bm_info[3] == "assistant":
+                    ref_msg_id = bm_info[2]
+                    matched_role = "assistant"
+            if not ep["u_text"] and ep["a_msgs"]:
+                ref_msg_id = ep["a_msgs"][0][0]
+                matched_role = "assistant"
+
+            # 源引用级与单卡级互补去重：仅当短轮次已被已入上下文的单张 L1/L3 卡片充分覆盖时跳过，避免跨卡词面并集误删真实证据
+            is_short_turn = len(ep["u_text"]) <= 260 and len(ep["a_text"]) <= 260
+            if (
+                covered_ref_set
+                and is_short_turn
+                and matched_role != "assistant"
+                and effective_rewrite.query_intent not in {"temporal", "evolution"}
+                and any(r in covered_ref_set for r in ep["all_msg_refs"])
+            ):
+                continue
+            if (
+                covered_term_sets
+                and not ep["a_text"]
+                and (not ep["date_str"] or ep["date_str"] in covered_blob)
+            ):
+                ep_terms = set(_terms(ep["full_text"], config=self.config))
+                if ep_terms and any(
+                    len(ep_terms & c_set) / len(ep_terms) >= 0.85 for c_set in covered_term_sets if c_set
+                ):
+                    continue
+
+            # 按命中 Chunk 精准摘录（助手长回复命中时把 75% 窗口分配给助手命中 Chunk，绝不截断答案行！）
+            date_prefix = (
+                f"[{ep['date_str']}] "
+                if (ep["date_str"] and ep["date_str"] not in ep["u_text"][:32])
+                else ""
+            )
+            parts: list[str] = []
+            if ep["u_text"] and ep["a_text"]:
+                if matched_role == "assistant":
+                    u_cap = min(220, int(snippet_cap * 0.25))
+                    u_snip = _excerpt(ep["u_text"], query_terms, limit=u_cap, leading_chars=60)
+                    a_cap = max(240, snippet_cap - len(u_snip) - 20)
+                    a_snip = _chunk_window(ep["a_text"], matched_chunk, a_cap)
+                else:
+                    u_cap = int(snippet_cap * 0.55)
+                    u_snip = _chunk_window(ep["u_text"], matched_chunk, u_cap)
+                    a_cap = min(420, max(180, snippet_cap - len(u_snip) - 20))
+                    a_snip = _chunk_window(ep["a_text"], None, a_cap)
+                parts.append(f"{date_prefix}User: {u_snip}")
+                parts.append(f"Assistant: {a_snip}")
+            elif ep["u_text"]:
+                u_snip = _chunk_window(ep["u_text"], matched_chunk, snippet_cap)
+                parts.append(f"{date_prefix}{u_snip}")
+                # 短单轮对话（如多轮闲聊中的 1 句回复）附带同会话相邻 1 句，补全问答上下文
+                if len(u_snip) < 200:
+                    if ep_idx + 1 < len(episodes) and episodes[ep_idx + 1]["session_id"] == ep["session_id"]:
+                        nxt = episodes[ep_idx + 1]["u_text"]
+                        if nxt:
+                            parts.append("Next: " + " ".join(nxt.split())[:180])
+                    elif ep_idx > 0 and episodes[ep_idx - 1]["session_id"] == ep["session_id"]:
+                        prv = episodes[ep_idx - 1]["u_text"]
+                        if prv:
+                            parts.insert(0, "Prev: " + " ".join(prv.split())[:180])
+            else:
+                a_snip = _chunk_window(ep["a_text"], matched_chunk, snippet_cap)
+                parts.append(f"{date_prefix}Assistant: {a_snip}")
+            body = "\n".join(parts)
+
+            bm_hit = ep_idx in bm25_map
+            vc_hit = ep_idx in vec_map
+            if bm_hit and vc_hit:
+                reason = "L0历史对话BM25+向量协同命中"
+            elif vc_hit:
+                reason = "L0历史对话语义向量协同命中"
+            else:
+                reason = "L0历史对话关键词协同命中"
+
+            ref = f"message:{ref_msg_id}"
+            entry_text = experience_entry(ref, reason, body)
+            trial_block = episodes_block([*rendered_entries, entry_text], note=block_note)
+            if len(trial_block) > max_chars:
+                if chosen:
+                    continue
+                # 至少尝试保留首条高分片段（缩减后）
+                short_body = body[: max(120, max_chars - len(block_note) - 120)]
+                entry_text = experience_entry(ref, reason, short_body)
+                body = short_body
+            rendered_entries.append(entry_text)
+            hit = MemorySearchHit(
+                reference=ref,
+                source="history",
+                title=f"历史对话({ep['date_str']})" if ep["date_str"] else "历史对话",
+                snippet=body,
+                matched_keywords=tuple(t for t in query_terms if _contains(body, t))[:6],
+                evidence_refs=(),
+                score=float(score),
+                created_at=ep["ts_ms"] / 1000 if ep["ts_ms"] else 0.0,
+                kind="episode",
+                content=body,
+                match_reason=reason,
+            )
+            chosen.append((ep["ts_ms"], hit, ref))
+
+        # 时间线 / 偏好演化类查询按时间从早到晚排列，便于模型精确计算日期与演变过程
+        if effective_rewrite.query_intent in {"temporal", "evolution"}:
+            chosen.sort(key=lambda item: (item[0], item[2]))
+        return tuple(item[1] for item in chosen)
 
     def trace_search(
         self,
@@ -1244,7 +1841,7 @@ class MemoryRetriever:
         limit = self.config.read_limit if limit is None else limit
         reference = reference.strip()
         prefix, separator, identity = reference.partition(":")
-        if prefix not in {"card", "message", "tool", "document", "manual"}:
+        if prefix not in {"card", "message", "tool", "document", "manual", "scene"}:
             references = self._known_references(scope, reference)
             pages = [self.read(scope, ref, offset=offset, limit=limit) for ref in references]
             pages = [page for page in pages if page is not None]
@@ -1261,7 +1858,25 @@ class MemoryRetriever:
             return None
         context: tuple[dict, ...] = ()
         card_revision = None
-        if prefix == "card":
+        if prefix == "scene":
+            from agent.core.prompt.renderers import render_card
+            all_cards = self._cards(scope, include_superseded=True)
+            target_key = identity.strip().casefold()
+            matched = [
+                c
+                for c in all_cards
+                if str(c.payload.get("subject") or "").strip().casefold() == target_key
+                or (
+                    str(c.payload.get("subject") or "").strip() in {"user", "assistant", ""}
+                    and str(c.payload.get("attribute") or "").strip().casefold().startswith(target_key)
+                )
+            ]
+            if not matched:
+                return None
+            matched.sort(key=lambda c: (c.status.value != "active", -_timestamp(c.updated_at), c.card_id))
+            body = "\n\n---\n\n".join(render_card(c) for c in matched)
+            source = "card"
+        elif prefix == "card":
             from agent.core.storage.sqlite.memory_store import read_user_memory
             with self.db.read() as conn:
                 item = read_user_memory(conn, identity, scope_key=scope.storage_key)
@@ -1362,7 +1977,7 @@ class MemoryRetriever:
     def _known_references(self, scope: IdentityScope, identity: str) -> tuple[str, ...]:
         """只按主键定位，不能把ID是否出现在正文中当成存在性判断。"""
         prefix, separator, value = identity.partition(":")
-        if separator and prefix in {"card", "message", "tool", "document", "manual"}:
+        if separator and prefix in {"card", "message", "tool", "document", "manual", "scene"}:
             return (identity,) if value else ()
         if not identity or len(identity) > self.config.reference_chars:
             return ()
@@ -1397,9 +2012,10 @@ class MemoryRetriever:
         from agent.core.storage.sqlite.codec import milliseconds
         return self._clock() if self._clock is not None else milliseconds()
 
-    def _cards(self, scope, *, kind=None):
+    def _cards(self, scope, *, kind=None, include_superseded: bool = False):
         from .memory_store import query_user_memories
-        where = "scope_key=? AND status IN ('active','disabled')"
+        statuses = "('active','disabled','superseded')" if include_superseded else "('active','disabled')"
+        where = f"scope_key=? AND status IN {statuses}"
         args = [scope.storage_key]
         if kind:
             where += " AND kind=?"

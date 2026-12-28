@@ -43,6 +43,7 @@ class MemoryContextLoader:
                 pinned_count=len(snapshot.pinned_preferences),
                 scene_count=len(snapshot.scene_entries),
                 selected_count=len(snapshot.experience_entries),
+                episode_count=len(snapshot.episode_entries),
                 diagnostics=[d.model_dump(mode="json") for d in snapshot.diagnostics])
         return snapshot.model_copy(update={"trace_steps": recorder.snapshot().steps})
 
@@ -260,8 +261,71 @@ class MemoryContextLoader:
             versions = {entry.reference: str(entry.revision) for entry in selected if entry.card_id and entry.revision}
             evidence["outputs"]["selected"] = [dict(source_ref=entry.reference,
                 source_version=versions.get(entry.reference), content=entry.render()) for entry in selected]
+
+        # L0+L1 协同对话片段召回：补充 L1 卡片未覆盖的精确日期、助手回复与细粒度对话细节
+        episodes: list[ExperienceEntry] = []
+        with trace_operation("memory.episodes", inputs=dict(
+            query=query,
+            limit=self.config.episode_limit,
+            max_chars=self.config.episode_max_chars,
+        )) as evidence:
+            if (
+                self._experience_retriever is None
+                or not hasattr(self._experience_retriever, "recall_episodes")
+                or not is_personal_scope(scope)
+                or not query.strip()
+                or self.config.episode_limit <= 0
+                or self.config.episode_max_chars <= 0
+            ):
+                episode_hits = ()
+                evidence.update(
+                    status="skipped",
+                    outputs=dict(
+                        reason="disabled" if (self.config.episode_limit <= 0 or self.config.episode_max_chars <= 0) else "unavailable_or_empty_query",
+                        selected=[],
+                    ),
+                )
+            else:
+                try:
+                    ep_fn = self._experience_retriever.recall_episodes
+                    kwargs = dict(
+                        limit=self.config.episode_limit,
+                        max_chars=self.config.episode_max_chars,
+                    )
+                    params = inspect.signature(ep_fn).parameters
+                    if "exclude_session_id" in params:
+                        kwargs["exclude_session_id"] = session_id
+                    if "covered_card_texts" in params:
+                        kwargs["covered_card_texts"] = tuple(
+                            e.content for e in (*pinned_profiles, *pinned, *selected)
+                        )
+                    if "covered_source_refs" in params:
+                        covered_refs: list[str] = []
+                        for hit_obj in (*profile_hits, *pinned_hits, *hits):
+                            covered_refs.extend(getattr(hit_obj, "evidence_refs", ()) or ())
+                        kwargs["covered_source_refs"] = tuple(dict.fromkeys(covered_refs))
+                    episode_hits = ep_fn(scope, query, **kwargs)
+                except Exception as exc:
+                    episode_hits = ()
+                    evidence.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+                    diagnostics.append(MemoryDiagnostic(code="memory_episodes_failed", message=str(exc)))
+            for hit in episode_hits:
+                episodes.append(
+                    ExperienceEntry(
+                        reference=hit.reference,
+                        match_reason=hit.match_reason,
+                        content=hit.content or hit.snippet,
+                        kind="episode",
+                    )
+                )
+            evidence["outputs"]["selected"] = [
+                dict(source_ref=entry.reference, content=entry.render())
+                for entry in episodes
+            ]
+
         return MemorySnapshot(scope=scope, session_id=session_id, documents=tuple(loaded),
             pinned_profiles=tuple(pinned_profiles), pinned_preferences=tuple(pinned),
             scene_entries=tuple(scenes), experience_entries=tuple(selected),
+            episode_entries=tuple(episodes),
             inline_project_doc_max_chars=self.config.inline_project_doc_max_chars,
             built_at=self._clock(), diagnostics=tuple(diagnostics), prompts=self.prompts)
