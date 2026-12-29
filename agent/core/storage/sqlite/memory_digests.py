@@ -72,6 +72,12 @@ def put_memory_digest(
     )
 
 
+def delete_memory_digest(conn: sqlite3.Connection, scope_key: str) -> bool:
+    """删除指定作用域的 L2 摘要缓存，卡片删改后避免旧摘要继续被召回。"""
+    cursor = conn.execute("DELETE FROM memory_digests WHERE scope_key=?", (scope_key,))
+    return cursor.rowcount > 0
+
+
 def message_chronology_map(conn: sqlite3.Connection, scope_key: str) -> dict[str, tuple[int, int]]:
     """Map message_id -> (order_index_1based, created_at_ms) in strict chronological order."""
     rows = conn.execute(

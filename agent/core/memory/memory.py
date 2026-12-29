@@ -20,11 +20,12 @@ logger = logging.getLogger(__name__)
 
 
 class Memory:
-    def __init__(self, storage, model_registry, *, root: Path, project_root: Path):
+    def __init__(self, storage, model_registry, *, root: Path, project_root: Path, event_bus=None):
         from .edit import MemoryEditor
         from .tools import MemorySearchTool, MemoryReadTool, MemoryEditTool
 
         self._storage = storage
+        self._event_bus = event_bus
         experience_config = MemoryExperienceConfig()
         root = Path(root)
         root.mkdir(parents=True, exist_ok=True)
@@ -127,8 +128,79 @@ class Memory:
         extractor = MemoryExtractor(memory_model, storage.memory, embedding=embedding)
         reviewer = MemoryBatchReviewer(extractor, validator=MemoryValidator())
         return MemoryReviewWorker(
-            storage, reviewer, storage.review_committer, maintenance=maintenance, review_config=review,
+            storage,
+            reviewer,
+            storage.review_committer,
+            maintenance=maintenance,
+            review_config=review,
+            on_extract_committed=self._publish_extract_completed,
         )
+
+    def _publish_extract_completed(self, job, summary: dict) -> None:
+        if self._event_bus is None:
+            return
+        from agent.types.events import LoopEvent
+
+        turn_ids = list(job.input.get("turn_ids") or [])
+        card_ids = list(summary.get("card_ids") or [])
+        self._event_bus.publish(
+            LoopEvent(
+                type="memory_extraction_completed",
+                turn_id=str(turn_ids[-1]) if turn_ids else "",
+                session_id=str(job.input.get("session_id") or ""),
+                data={
+                    "job_id": job.job_id,
+                    "scope_key": job.scope_key,
+                    "turn_ids": turn_ids,
+                    "card_ids": card_ids,
+                    "card_count": len(card_ids),
+                    "replaced_count": len(summary.get("replaced") or []),
+                    "rejected_count": len(summary.get("rejected") or []),
+                    "skipped_count": int(summary.get("skipped") or 0),
+                },
+            )
+        )
+
+    def notify_worker(self) -> None:
+        """唤醒后台记忆工作线程（如删卡后尽快重建 L2 摘要或处理新任务）。"""
+        self._worker.notify()
+
+    def trigger_extract(self, scope, *, session_id: str | None = None) -> dict:
+        """手动冲刷当前作用域或指定会话的待提取轮次，并唤醒后台提取线程。"""
+        with self._storage.db.write() as conn:
+            if session_id:
+                pending_before = conn.execute(
+                    "SELECT COUNT(*) FROM turns t JOIN sessions s USING(session_id) "
+                    "WHERE s.scope_key=? AND t.session_id=? AND t.memory_pending=1",
+                    (scope.storage_key, session_id),
+                ).fetchone()[0]
+                job = self._storage.review_scheduler.flush_session(
+                    conn,
+                    scope.storage_key,
+                    session_id,
+                    trigger_type="manual",
+                    allow_in_flight=True,
+                    require_threshold=False,
+                    max_turns=self._storage.review_scheduler.config.batch_turns,
+                    drain_all=True,
+                )
+            else:
+                pending_before = conn.execute(
+                    "SELECT COUNT(*) FROM turns t JOIN sessions s USING(session_id) "
+                    "WHERE s.scope_key=? AND t.memory_pending=1",
+                    (scope.storage_key,),
+                ).fetchone()[0]
+                job = self._storage.review_scheduler.flush_scope(
+                    conn,
+                    scope.storage_key,
+                    trigger_type="manual",
+                )
+        self._worker.notify()
+        return {
+            "enqueued": job is not None,
+            "job_id": job.job_id if job is not None else None,
+            "pending_turns_before": int(pending_before),
+        }
 
     def freeze(self, scope, *, session_id, query="", persist=True):
         return self._context.freeze(scope, session_id=session_id, query=query, persist=persist)

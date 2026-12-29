@@ -163,3 +163,73 @@ class SqliteMemoryStore:
                 item.model_copy(update={"status": UserCardStatus.DELETED}),
                 expected_revision=expected_revision,
             )
+
+    def delete_card(
+        self,
+        card_id: str,
+        *,
+        scope_key: str,
+        expected_revision: int | None = None,
+        now=None,
+    ):
+        """在单事务内软删除当前作用域下的卡片并同步清理过期的 L2 摘要缓存。"""
+        from .memory_card_mutation import MemoryCardConflictError
+        from .memory_digests import delete_memory_digest
+
+        with self.db.write() as conn:
+            item = read_user_memory(conn, card_id, scope_key=scope_key)
+            if item is None:
+                raise LookupError(card_id)
+            if expected_revision is not None and item.revision != expected_revision:
+                raise RevisionConflictError("卡片版本已变化")
+            if item.status is UserCardStatus.DELETED:
+                raise MemoryCardConflictError("卡片已被删除")
+            if item.status is UserCardStatus.SUPERSEDED:
+                raise MemoryCardConflictError("卡片已被新版本替代，无需删除")
+            updated = put_user_memory(
+                conn,
+                item.model_copy(update={"status": UserCardStatus.DELETED}),
+                expected_revision=item.revision,
+                now=now,
+            )
+            digest_invalidated = delete_memory_digest(conn, scope_key)
+            return updated, digest_invalidated
+
+    def restore_card(
+        self,
+        card_id: str,
+        *,
+        scope_key: str,
+        expected_revision: int | None = None,
+        now=None,
+    ):
+        """恢复已软删除的卡片为生效状态，并校验同槽位冲突与同步清理 L2 摘要缓存。"""
+        from .memory_card_mutation import MemoryCardConflictError
+        from .memory_digests import delete_memory_digest
+
+        with self.db.write() as conn:
+            item = read_user_memory(conn, card_id, scope_key=scope_key)
+            if item is None:
+                raise LookupError(card_id)
+            if expected_revision is not None and item.revision != expected_revision:
+                raise RevisionConflictError("卡片版本已变化")
+            if item.status is not UserCardStatus.DELETED:
+                raise MemoryCardConflictError("只有已删除的卡片才能恢复")
+            if item.slot_key is not None:
+                conflict = conn.execute(
+                    "SELECT card_id FROM memory_cards "
+                    "WHERE scope_key=? AND slot_key=? AND status='active' AND card_id<>? LIMIT 1",
+                    (scope_key, item.slot_key, item.card_id),
+                ).fetchone()
+                if conflict is not None:
+                    raise MemoryCardConflictError(
+                        f"同一槽位已存在生效卡片（{conflict[0]}），请先删除当前生效卡片后再恢复"
+                    )
+            updated = put_user_memory(
+                conn,
+                item.model_copy(update={"status": UserCardStatus.ACTIVE}),
+                expected_revision=item.revision,
+                now=now,
+            )
+            digest_invalidated = delete_memory_digest(conn, scope_key)
+            return updated, digest_invalidated

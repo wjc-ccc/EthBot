@@ -108,7 +108,13 @@ def build_runtime(config: RuntimeConfig | None = None, *, model_registry=None) -
 
     ### 启动memory模块
     if config.use_memory:
-        memory = Memory(storage, models, root=data_root / "memory", project_root=ROOT)
+        memory = Memory(
+            storage,
+            models,
+            root=data_root / "memory",
+            project_root=ROOT,
+            event_bus=trace.events,
+        )
         tools.load(memory)
     else:
         memory = None

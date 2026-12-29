@@ -45,12 +45,17 @@ from urllib.parse import parse_qs, urlparse
 from ..channel.channel_frontier import FrontierChannel
 from agent.types.events import LoopEvent
 from agent.types.notes import BoardItemCreate, BoardItemUpdate
+from agent.types.storage import AuditEntry
 from pydantic import ValidationError
 from agent.types.perception.trace import PerceptionTurnTrace
 from ..gateway.session_key import build_session_key
+from agent.core.memory.experience_rendering import card_text
 from agent.core.memory.memory_scope import build_memory_scope
 from ..storage.sqlite.catalog import CatalogError, list_catalog, read_table_page
+from ..storage.sqlite.errors import RevisionConflictError
+from ..storage.sqlite.memory_card_mutation import MemoryCardConflictError
 from .gateway import Gateway
+from .memory_card_queries import get_memory_card_detail, get_memory_overview, list_memory_cards
 from .trace_modules import list_modules, list_traces, perception_summary
 from agent.types.model_usage import cache_hit_rate
 from .memory_trace_queries import trace_detail, run_detail, source_detail, list_runs
@@ -62,6 +67,9 @@ from agent.types.observability import ObservabilityConfig
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _MAX_BOARD_BODY_BYTES = 1024 * 1024
 _BOARD_ITEM_PATH_RE = re.compile(r"^/api/board/items/([A-Za-z0-9_-]{1,64})$")
+_MEMORY_CARD_PATH_RE = re.compile(r"^/api/memory/cards/([A-Za-z0-9_:-]{1,128})$")
+_MEMORY_CARD_RESTORE_PATH_RE = re.compile(r"^/api/memory/cards/([A-Za-z0-9_:-]{1,128})/restore$")
+_UI_INDEX_PATH = Path(__file__).resolve().parent / "ui" / "index.html"
 
 
 def _event_to_json(event: LoopEvent) -> str:
@@ -133,9 +141,20 @@ class _Handler(BaseHTTPRequestHandler):
             except (OSError, ValueError):
                 pass
 
+    def _is_same_origin(self, origin: str) -> bool:
+        parsed = urlparse(origin)
+        if parsed.scheme != "http" or parsed.path or parsed.query or parsed.fragment:
+            return False
+        bound_host, bound_port = self.server.server_address[:2]
+        if parsed.port != bound_port:
+            return False
+        if bound_host in _LOOPBACK_HOSTS and parsed.hostname in _LOOPBACK_HOSTS:
+            return True
+        return parsed.hostname == bound_host
+
     def _origin_allowed(self) -> bool:
         origin = self.headers.get("Origin")
-        if origin and origin not in self.server.allowed_origins:
+        if origin and origin not in self.server.allowed_origins and not self._is_same_origin(origin):
             self._drain_small_body()
             self._send_json({"error": "origin not allowed"}, status=403)
             return False
@@ -218,9 +237,14 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self) -> None:
+        path, query = self._parse_path()
+        if path in ("/", "/ui"):
+            if not self._origin_allowed():
+                return
+            self._handle_ui_index()
+            return
         if not self._authorized():
             return
-        path, query = self._parse_path()
         if path == "/api/status":
             self._send_json(self.server.gateway.status())
         elif path == "/api/sessions":
@@ -229,6 +253,14 @@ class _Handler(BaseHTTPRequestHandler):
             self._handle_sse()
         elif path == "/api/board/items":
             self._handle_board_list(query)
+        elif path == "/api/memory/cards":
+            self._handle_memory_cards_list(query)
+        elif path == "/api/memory/overview":
+            self._handle_memory_overview(query)
+        elif (card_match := _MEMORY_CARD_PATH_RE.match(path)) is not None:
+            self._handle_memory_card_detail(card_match.group(1), query)
+        elif path.startswith("/api/memory/cards/"):
+            self._send_json({"error": "invalid card id"}, status=400)
         elif path == "/api/debug/memory/session":
             self._handle_debug_session(query)
         elif path == "/api/debug/memory/sessions":
@@ -259,9 +291,18 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if not self._authorized():
             return
-        path, _query = self._parse_path()
+        path, query = self._parse_path()
         if path == "/api/board/items":
             self._handle_board_create()
+            return
+        if path == "/api/memory/extract":
+            self._handle_memory_extract(query)
+            return
+        if (restore_match := _MEMORY_CARD_RESTORE_PATH_RE.match(path)) is not None:
+            self._handle_memory_card_restore(restore_match.group(1), query)
+            return
+        if path.startswith("/api/memory/cards/") and path.endswith("/restore"):
+            self._send_json({"error": "invalid card id"}, status=400)
             return
         if path not in ("/api/chat", "/api/reset"):
             self._send_json({"error": f"unknown path: {path}"}, status=404)
@@ -290,12 +331,16 @@ class _Handler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         if not self._authorized():
             return
-        path, _query = self._parse_path()
+        path, query = self._parse_path()
         match = _BOARD_ITEM_PATH_RE.match(path)
         if match:
             self._handle_board_delete(match.group(1))
         elif path.startswith("/api/board/items/"):
             self._send_json({"error": "invalid item id"}, status=400)
+        elif (card_match := _MEMORY_CARD_PATH_RE.match(path)) is not None:
+            self._handle_memory_card_delete(card_match.group(1), query)
+        elif path.startswith("/api/memory/cards/"):
+            self._send_json({"error": "invalid card id"}, status=400)
         else:
             self._send_json({"error": f"unknown path: {path}"}, status=404)
 
@@ -368,6 +413,253 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json({"error": "item not found"}, status=404)
             return
         self._send_json({"deleted": True, "id": item_id})
+
+    def _handle_ui_index(self) -> None:
+        if not _UI_INDEX_PATH.is_file():
+            self._send_json({"error": "built-in ui not found"}, status=404)
+            return
+        body = _UI_INDEX_PATH.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self._send_cors()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _require_storage(self):
+        storage = self.server.storage
+        if storage is None or getattr(storage, "memory", None) is None:
+            self._send_json({"error": "memory storage unavailable"}, status=503)
+            return None
+        return storage
+
+    @staticmethod
+    def _parse_optional_revision(raw_value) -> int | None:
+        if raw_value is None or raw_value == "":
+            return None
+        if isinstance(raw_value, bool):
+            raise ValueError("expected_revision 必须是正整数")
+        value = int(raw_value)
+        if value < 1:
+            raise ValueError("expected_revision 必须是正整数")
+        return value
+
+    def _handle_memory_cards_list(self, query: dict) -> None:
+        storage = self._require_storage()
+        if storage is None:
+            return
+        try:
+            limit = int(query.get("limit") or 100)
+            offset = int(query.get("offset") or 0)
+        except ValueError:
+            self._send_json({"error": "limit and offset must be integers"}, status=400)
+            return
+        source = FrontierChannel.build_source(query)
+        scope = build_memory_scope(source)
+        try:
+            payload = list_memory_cards(
+                storage,
+                scope.storage_key,
+                status=query.get("status") or None,
+                kind=query.get("kind") or None,
+                session_id=query.get("session_id") or None,
+                turn_id=query.get("turn_id") or None,
+                q=query.get("q") or None,
+                limit=limit,
+                offset=offset,
+            )
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, status=400)
+            return
+        self._send_json(payload)
+
+    def _handle_memory_card_detail(self, raw_card_id: str, query: dict) -> None:
+        storage = self._require_storage()
+        if storage is None:
+            return
+        card_id = raw_card_id.removeprefix("card:")
+        source = FrontierChannel.build_source(query)
+        scope = build_memory_scope(source)
+        detail = get_memory_card_detail(storage, scope.storage_key, card_id)
+        if detail is None:
+            self._send_json({"error": "memory card not found"}, status=404)
+            return
+        self._send_json({"card": detail})
+
+    def _handle_memory_overview(self, query: dict) -> None:
+        storage = self._require_storage()
+        if storage is None:
+            return
+        try:
+            episode_limit = int(query.get("episode_limit") or 30)
+        except ValueError:
+            self._send_json({"error": "episode_limit must be an integer"}, status=400)
+            return
+        source = FrontierChannel.build_source(query)
+        scope = build_memory_scope(source)
+        self._send_json(
+            get_memory_overview(storage, scope.storage_key, episode_limit=episode_limit)
+        )
+
+    def _handle_memory_card_delete(self, raw_card_id: str, query: dict) -> None:
+        storage = self._require_storage()
+        if storage is None:
+            return
+        body, err_status, err_msg = self._read_board_json_body()
+        if err_status is not None:
+            self._send_json({"error": err_msg}, status=err_status)
+            return
+        merged = {**query, **(body or {})}
+        try:
+            expected_revision = self._parse_optional_revision(merged.get("expected_revision"))
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, status=400)
+            return
+        reason = str(merged.get("reason") or "ui_delete").strip()[:200]
+        card_id = raw_card_id.removeprefix("card:")
+        source = FrontierChannel.build_source(merged)
+        scope = build_memory_scope(source)
+        try:
+            updated, digest_invalidated = storage.memory.delete_card(
+                card_id,
+                scope_key=scope.storage_key,
+                expected_revision=expected_revision,
+            )
+        except LookupError:
+            self._send_json({"error": "memory card not found"}, status=404)
+            return
+        except (RevisionConflictError, MemoryCardConflictError) as exc:
+            self._send_json({"error": str(exc)}, status=409)
+            return
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, status=400)
+            return
+
+        if getattr(storage, "audit", None) is not None:
+            storage.audit.append(
+                AuditEntry(
+                    actor="user",
+                    op="memory_card_delete",
+                    target=f"card:{updated.card_id}",
+                    content_preview=card_text(updated),
+                    reason=reason,
+                    scope_key=scope.storage_key,
+                )
+            )
+        if self.server.memory is not None and hasattr(self.server.memory, "notify_worker"):
+            self.server.memory.notify_worker()
+
+        session_key = build_session_key(source, agent_id=self.server.gateway.agent_id)
+        self.server.gateway.events.publish(
+            LoopEvent(
+                type="memory_card_deleted",
+                session_key=session_key,
+                data={
+                    "card_id": updated.card_id,
+                    "kind": updated.kind.value,
+                    "status": updated.status.value,
+                    "revision": updated.revision,
+                    "scope_key": scope.storage_key,
+                    "digest_invalidated": digest_invalidated,
+                },
+            )
+        )
+        detail = get_memory_card_detail(storage, scope.storage_key, updated.card_id)
+        self._send_json(
+            {
+                "deleted": True,
+                "card": detail,
+                "digest_invalidated": digest_invalidated,
+            }
+        )
+
+    def _handle_memory_card_restore(self, raw_card_id: str, query: dict) -> None:
+        storage = self._require_storage()
+        if storage is None:
+            return
+        body, err_status, err_msg = self._read_board_json_body()
+        if err_status is not None:
+            self._send_json({"error": err_msg}, status=err_status)
+            return
+        merged = {**query, **(body or {})}
+        try:
+            expected_revision = self._parse_optional_revision(merged.get("expected_revision"))
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, status=400)
+            return
+        card_id = raw_card_id.removeprefix("card:")
+        source = FrontierChannel.build_source(merged)
+        scope = build_memory_scope(source)
+        try:
+            updated, digest_invalidated = storage.memory.restore_card(
+                card_id,
+                scope_key=scope.storage_key,
+                expected_revision=expected_revision,
+            )
+        except LookupError:
+            self._send_json({"error": "memory card not found"}, status=404)
+            return
+        except (RevisionConflictError, MemoryCardConflictError) as exc:
+            self._send_json({"error": str(exc)}, status=409)
+            return
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, status=400)
+            return
+
+        if getattr(storage, "audit", None) is not None:
+            storage.audit.append(
+                AuditEntry(
+                    actor="user",
+                    op="memory_card_restore",
+                    target=f"card:{updated.card_id}",
+                    content_preview=card_text(updated),
+                    reason="ui_restore",
+                    scope_key=scope.storage_key,
+                )
+            )
+        if self.server.memory is not None and hasattr(self.server.memory, "notify_worker"):
+            self.server.memory.notify_worker()
+
+        session_key = build_session_key(source, agent_id=self.server.gateway.agent_id)
+        self.server.gateway.events.publish(
+            LoopEvent(
+                type="memory_card_restored",
+                session_key=session_key,
+                data={
+                    "card_id": updated.card_id,
+                    "kind": updated.kind.value,
+                    "status": updated.status.value,
+                    "revision": updated.revision,
+                    "scope_key": scope.storage_key,
+                    "digest_invalidated": digest_invalidated,
+                },
+            )
+        )
+        detail = get_memory_card_detail(storage, scope.storage_key, updated.card_id)
+        self._send_json(
+            {
+                "restored": True,
+                "card": detail,
+                "digest_invalidated": digest_invalidated,
+            }
+        )
+
+    def _handle_memory_extract(self, query: dict) -> None:
+        memory = self.server.memory
+        if memory is None or not hasattr(memory, "trigger_extract"):
+            self._send_json({"error": "memory extraction unavailable"}, status=503)
+            return
+        body, err_status, err_msg = self._read_board_json_body()
+        if err_status is not None:
+            self._send_json({"error": err_msg}, status=err_status)
+            return
+        merged = {**query, **(body or {})}
+        source = FrontierChannel.build_source(merged)
+        scope = build_memory_scope(source)
+        session_id = str(merged.get("session_id") or "").strip() or None
+        result = memory.trigger_extract(scope, session_id=session_id)
+        self._send_json({"scope_key": scope.storage_key, **result})
 
     def _handle_chat(self, body: dict) -> None:
         if not isinstance(body.get("text"), str) or not body["text"].strip():
@@ -447,7 +739,9 @@ class _Handler(BaseHTTPRequestHandler):
             "messages": [
                 {
                     "message_id": m.message_id,
+                    "turn_id": m.turn_id,
                     "role": m.role,
+                    "source_type": m.source_type,
                     "content_text": m.content_text,
                     "created_at": m.created_at,
                     "seq_id": m.seq_id,
