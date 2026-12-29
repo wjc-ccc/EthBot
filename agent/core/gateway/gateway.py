@@ -4,7 +4,7 @@ Gateway — 进程内消息枢纽（MessageBus 双队列 + 按 session_key 排�
 核心能力：
     1. Channel 注册与管理（register_channel / get_channel）
     2. MessageBus 输入输出（submit/ask 入站，_outbound_dispatch_loop 出站分发）
-    3. session_key 构建与上下文寻找（build_session_key + SessionStore）
+    3. session_key 构建（build_session_key），会话上下文由 Agent 恢复
     4. 同 session_key 按到达顺序串行（每 key 一个待处理队列），不同 key 并行（线程池）
 
 数据流：

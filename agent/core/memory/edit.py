@@ -1,7 +1,7 @@
 """面向模型的卡片修改与个人手册编辑工具。
 
 职责：校验操作参数和运行时 scope；卡片修改暂存，手册修改交给受约束编辑器。
-边界：不直接决定后台提炼内容；卡片暂存结果须由 SessionStore 随轮次提交。
+边界：不直接决定后台提炼内容；卡片暂存结果须由 SqliteSessionStore 随轮次提交。
 关联：Agent 注入当前用户消息 ID，Memory 的编辑接口与 MarkdownDocuments 执行写入。
 """
 from __future__ import annotations

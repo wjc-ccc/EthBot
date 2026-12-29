@@ -1,7 +1,7 @@
 """
 SkillRepository — 技能版本库
 
-目录是启动事实。本模块只做三件事：
+目录是启动事实。本模块只做四件事：
     - record：文件内容和最新版本不同时，向 SQLite 追加一版
     - import_skill：把技能写成 source=system；已有 user 技能拒绝覆盖
     - assign_user：把已有技能改成某个用户所有

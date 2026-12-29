@@ -1,6 +1,6 @@
 """Memory 五层定义、权威顺序和合法类型。"""
 # 职责：给文档和临时原子提供归属层级；Task 枚举仅保留历史 Trace 含义。
-# 边界：权威排序是声明性规则，未在这里执行跨层冲突裁决；卡片类别见 card_types.py。
+# 边界：权威排序是声明性规则，未在这里执行跨层冲突裁决；卡片类别见 categories.py。
 # 关联：MarkdownDocuments、MemoryItem 和 Validator 使用这些枚举与类型检查。
 from __future__ import annotations
 

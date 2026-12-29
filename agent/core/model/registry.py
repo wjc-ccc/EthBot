@@ -7,7 +7,7 @@ ModelRegistry — 模型注册表
     model = registry.get("deepseek")  # 指定 provider
 
 上层（Agent）只通过注册表取模型，不直接 import 具体 provider，
-这样新增 provider 时只需在这里注册一行，Loop 零改动。
+这样新增 provider 时只需在这里注册一行，Agent 零改动。
 """
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ class ModelRegistry:
     def get(self, name: str | None = None) -> BaseModel:
         """
         按名称取模型；name 为空时依次尝试：注册表默认 → 环境变量 MODEL 前缀 → 第一个已注册。
-        找不到抛 KeyError，由上层（Loop 容错）决定兜底。
+        找不到抛 KeyError，由上层（Agent 容错）决定兜底。
         """
         if name:
             if name not in self._models:

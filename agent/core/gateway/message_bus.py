@@ -6,7 +6,7 @@ MessageBus — 进程内消息总线（入站/出站双队列）
     [outbound] --publish_outbound--> Channel.deliver_to_OutboundEvent
 
 这不是独立进程的 message bus，而是同进程 queue.Queue 的封装：
-    - 各 Channel 只 put，不碰 Session/Loop
+    - 各 Channel 只 put，不碰 Session/Agent
     - Gateway 是唯一消费者/生产者枢纽
     - 要分布式时把内部 Queue 换成 Redis List 即可，接口不变
 

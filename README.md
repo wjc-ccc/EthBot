@@ -49,7 +49,7 @@ flowchart TD
 
 ### 每次推理会重新准备哪些内容？
 
-同一轮复用已选定的记忆、技能和工具。工具返回后，[Perception](agent/core/perception/perception_engine.py) 重新组装输入，保留 P0、P1 内容，由 [Admission](agent/core/perception/perception_admission.py) 决定 P2 历史的展示形式。启用 [Anchor](agent/core/perception/perception_anchor.py) 时，上次实际输入用量达到阈值且未压缩历史超过保留轮数，才会尝试压缩较早的轮次。
+同一轮复用已选定的记忆、技能和工具。工具返回后，[Perception](agent/core/perception/perception_engine.py) 重新组装输入，保留 P0、P1 内容，由 [Admission](agent/core/perception/perception_admission.py) 决定 P2 历史中较长工具结果以原文、裁剪后的文本还是移出形式展示。启用 [Anchor](agent/core/perception/perception_anchor.py) 时，上次实际输入用量达到阈值且未压缩历史超过保留轮数，才会尝试压缩较早的轮次。
 
 模型请求失败时，重试复用同一份输入。上面的计算器示例如果额外重试一次，就有 1 轮对话、2 次输入构建、3 次主模型请求和 1 次工具执行。[LoopConfig](agent/types/agent_loop.py) 默认每轮最多迭代 1000 次，每次请求最多额外重试 2 次。
 

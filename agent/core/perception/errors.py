@@ -1,4 +1,4 @@
-"""Perception 的预算、Anchor 构建/压缩和判官错误。"""
+"""Perception 的 Anchor 构建/压缩和判官错误。"""
 from __future__ import annotations
 
 

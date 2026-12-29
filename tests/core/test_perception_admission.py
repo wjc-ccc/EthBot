@@ -1,4 +1,4 @@
-"""条目级上下文准入：通过 PerceptionBuilder / AgentLoop 公开接口验证。"""
+"""条目级上下文准入：通过 PerceptionBuilder / Agent 公开接口验证。"""
 from __future__ import annotations
 from tests.perception_fakes import build_context
 import json
@@ -527,7 +527,7 @@ def test_readback_miss_pins_full_text():
 
     assert pinned is not None and pinned.missed and pinned.action == "keep"
     assert _tool_contents(second)["c_defer"] == _body("defer")
-    # Rebuilding does not recount a historical miss; Loop records the readback event once.
+    # Rebuilding does not recount a historical miss; Agent records the readback event once.
     assert second.metrics.admission_missed_count == 0
     assert mark_readback_miss(verdicts, "tool:c_keep")[1] is None
     assert mark_readback_miss(verdicts, "message:c_trim")[1] is None
@@ -553,7 +553,7 @@ class _ReadbackModel:
 
 
 def test_agent_loop_pins_verdict_when_model_reads_back():
-    """AgentLoop 在 memory_read 命中被移出的结果时钉住定案并发事件。"""
+    """Agent 在 memory_read 命中被移出的结果时钉住定案并发事件。"""
     from agent.core.event_bus import EventBus
 
     session = _three_zone_session()

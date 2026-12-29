@@ -4,7 +4,7 @@ BaseChannel — Channel 基类：平台原始载荷 → InboundEvent；OutboundR
 职责边界（全项目约定）：
     - 平台字段解析只发生在 Channel（parse_to_InboundEvent）
     - 出站平台投递只发生在 Channel（deliver_to_OutboundEvent）
-    - Channel 不碰 Session / Loop / 模型；拿到事件后 send_gateway 交给总线
+    - Channel 不碰 Session / Agent / 模型；拿到事件后 send_gateway 交给总线
 
 与 Gateway 的关系：
     Gateway.register_channel(channel) 时会回调 bind_gateway(self)，

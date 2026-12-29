@@ -1,4 +1,4 @@
-"""SQLite 记忆检索实现：原检索排序、作用域与分页规则保持。"""
+"""SQLite 记忆检索实现：BM25 与向量混合排序、作用域过滤和按引用分页读取。"""
 from __future__ import annotations
 import hashlib
 import json

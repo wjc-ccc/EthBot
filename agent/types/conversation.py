@@ -6,7 +6,7 @@ message_attachments、tool_calls 的列同名同单位（时间是 UTC 毫秒）
 标 exclude=True 的字段只在一轮内使用，不落库。
 
     - ContentPart  : 渠道入站的多模态部件，只在构造用户消息时转换一次
-    - TurnResult   : Loop → Gateway 的一轮结果
+    - TurnResult   : Agent → Gateway 的一轮结果
 """
 from __future__ import annotations
 import json
@@ -231,7 +231,7 @@ class Session(BaseModel):
 
 #*** 单个 turn信息统计 ***
 class TurnResult(BaseModel):
-    """Loop → Gateway：一轮对话结果。"""
+    """Agent → Gateway：一轮对话结果。"""
     final_text: str | None = None
     session_id: str = Field(default_factory=str)
     turn_id: str = Field(default_factory=str)

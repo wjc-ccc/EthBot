@@ -1,9 +1,8 @@
-"""按运行时 scope 检索卡片、对话原文、工具结果和已登记文档。
+"""记忆检索共用的文本处理与匹配辅助。
 
-职责：提供关键词搜索、按引用分页读取，以及少量经验卡的自动召回。
-边界：只读；当前没有语义/RAG 检索，卡片写入与失效由存储层管理。
-关联：memory_search/read 工具调用这里；MemoryContextLoader 调用 recall。
-每次读取重新校验 scope，不能依赖模型传来的引用自行授权。
+职责：分词与归一化、关键词/实体匹配、时间戳与片段摘录，以及文档 scope 和证据引用计算。
+边界：只做纯函数辅助，不查询数据库、不校验权限；写入与失效由存储层管理。
+关联：MemoryRetriever、MemoryBM25、MemoryContextLoader 和 MemoryExtractor 共用这些函数。
 """
 from __future__ import annotations
 
