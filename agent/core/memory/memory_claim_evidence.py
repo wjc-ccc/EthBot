@@ -19,12 +19,12 @@ import re
 def explicit_user_statement(text: str, kind: str | None = None, *, config: MemoryEvidenceConfig | None = None) -> bool:
     """用户原文是否明确陈述或要求修改；kind 为空时接受任一类别的句首陈述。"""
     config = config or MemoryEvidenceConfig()
-    text = text.strip()
-    if any(marker in text for marker in config.explicit_requests):
+    lowered = text.strip().casefold()
+    if any(marker.casefold() in lowered for marker in config.explicit_requests):
         return True
     openings = config.explicit_openings.get(kind, ()) if kind else tuple(
         marker for markers in config.explicit_openings.values() for marker in markers)
-    return any(text.startswith(marker) for marker in openings)
+    return any(lowered.startswith(marker.casefold()) for marker in openings)
 
 
 def substantive_outcome(text: str, *, config: MemoryEvidenceConfig | None = None) -> bool:

@@ -80,6 +80,7 @@ _PERCEPTION_COLUMNS = (
     "readback_miss_rate", "admission_candidates", "admission_judged_count", "admission_judge_failures",
     "admission_judge_latency_ms", "admission_rule_count", "admission_trimmed_count", "admission_deferred_count",
     "anchor_status", "anchor_covered_turns", "anchor_builder_attempts", "anchor_error_code",
+    "auto_recall_triggered", "auto_recall_count", "pinned_preference_count", "has_memory_digest",
     "input_token_count", "output_token_count", "cache_hit_rate", "anchor_input_tokens", "anchor_output_tokens",
 )
 
@@ -111,6 +112,33 @@ def _trace_filter_options(
         conn.close()
 
 
+def _extract_perception_memory_recall(builds_json: object) -> dict[str, object]:
+    defaults = {
+        "auto_recall_triggered": False,
+        "auto_recall_count": 0,
+        "pinned_preference_count": 0,
+        "has_memory_digest": False,
+    }
+    if not builds_json or not isinstance(builds_json, str):
+        return defaults
+    try:
+        builds = json.loads(builds_json)
+    except (ValueError, TypeError):
+        return defaults
+    if not isinstance(builds, list):
+        return defaults
+    for build in reversed(builds):
+        if isinstance(build, dict) and isinstance(build.get("memory_recall"), dict):
+            recall = build["memory_recall"]
+            return {
+                "auto_recall_triggered": bool(recall.get("auto_recall_triggered", False)),
+                "auto_recall_count": int(recall.get("recalled_count") or 0),
+                "pinned_preference_count": int(recall.get("pinned_preference_count") or 0),
+                "has_memory_digest": bool(recall.get("has_digest", False)),
+            }
+    return defaults
+
+
 def _read_perception(
     databases: Mapping[str, Path], *, session_id: str | None, limit: int, offset: int,
     filters: Mapping[str, object], config=None,
@@ -131,12 +159,15 @@ def _read_perception(
         total = conn.execute("SELECT COUNT(*) FROM perception_traces" + where, params).fetchone()[0]
         names = ("trace_id", "session_id", "turn_id", "created_at", *SUMMARY_COLUMNS)
         stored = conn.execute(
-            "SELECT " + ",".join(names) + " FROM perception_traces" + where
+            "SELECT " + ",".join((*names, "builds_json")) + " FROM perception_traces" + where
             + " ORDER BY created_at DESC,turn_id DESC LIMIT ? OFFSET ?", (*params, limit, offset),
         ).fetchall()
-        rows = [dict(zip(names, row), details="查看质量摘要") for row in stored]
-        for row in rows:
+        rows = []
+        for raw_row in stored:
+            row = dict(zip(names, raw_row[:-1]), details="查看质量摘要")
             row["created_at"] = str(row["created_at"]) if row["created_at"] is not None else None
+            row.update(_extract_perception_memory_recall(raw_row[-1]))
+            rows.append(row)
     finally:
         conn.close()
     return _columns(_PERCEPTION_COLUMNS, rows), rows, total
@@ -154,6 +185,8 @@ def _read_memory(
 
 
 def _trace_column_group(name):
+    if name in {"auto_recall_triggered", "auto_recall_count", "pinned_preference_count", "has_memory_digest"}:
+        return "Memory auto-recall"
     if name in {"input_token_count", "output_token_count", "cache_hit_rate", "anchor_input_tokens", "anchor_output_tokens"}:
         return "API usage"
     if name.startswith("anchor_"):

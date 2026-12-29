@@ -59,6 +59,24 @@ class ModelCallSummary(BaseModel):
                    output_token_count=outgoing, cached_input_tokens=cached_input_tokens(call.usage))
 
 
+class PerceptionMemoryRecallSummary(BaseModel):
+    """Perception 视角下本轮进入上下文的记忆自动召回摘要（不保存原文）。"""
+    model_config = ConfigDict(frozen=True)
+    auto_recall_triggered: bool = False
+    manual_injected: bool = False
+    document_count: int = Field(default=0, ge=0)
+    pinned_preference_count: int = Field(default=0, ge=0)
+    has_digest: bool = False
+    digest_chars: int = Field(default=0, ge=0)
+    recalled_count: int = Field(default=0, ge=0)
+    recalled_fact_count: int = Field(default=0, ge=0)
+    recalled_experience_count: int = Field(default=0, ge=0)
+    recalled_episode_count: int = Field(default=0, ge=0)
+    recalled_refs: tuple[str, ...] = ()
+    pinned_refs: tuple[str, ...] = ()
+    included_experience_message_ids: tuple[str, ...] = ()
+
+
 class PerceptionBuildSummary(PerceptionMetrics):
     """perception_traces.builds_json 中的一次构建；指标字段与 PerceptionMetrics 同名。"""
     model_config = ConfigDict(frozen=True)
@@ -67,6 +85,7 @@ class PerceptionBuildSummary(PerceptionMetrics):
     error_text: str | None = None
     calls: tuple[ModelCallSummary, ...] = ()
     records: tuple[PerceptionRecord, ...] = ()
+    memory_recall: PerceptionMemoryRecallSummary | None = None
 
     @property
     def model_calls(self):
@@ -142,4 +161,9 @@ def perception_summary(payload):
     for key, field in (("anchor_input_tokens", "input_token_count"), ("anchor_output_tokens", "output_token_count")):
         values = [getattr(call, field) for call in calls]
         result[key] = sum(values) if values and all(value is not None for value in values) else None
+    recall = next((build.memory_recall for build in reversed(trace.builds) if build.memory_recall is not None), None)
+    result["auto_recall_triggered"] = bool(recall.auto_recall_triggered) if recall is not None else False
+    result["auto_recall_count"] = recall.recalled_count if recall is not None else 0
+    result["pinned_preference_count"] = recall.pinned_preference_count if recall is not None else 0
+    result["has_memory_digest"] = bool(recall.has_digest) if recall is not None else False
     return result

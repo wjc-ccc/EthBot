@@ -182,6 +182,10 @@ class MemoryTurnTrace(MemoryRecorder):
                     version = str(entry.revision) if entry.card_id and entry.revision else None
                     inject(entry.reference, version, text)
                     framework = framework.replace(text, "", 1)
+                digest_text = snapshot.render_digest()
+                if digest_text and digest_text in framework:
+                    inject("digest:l2", None, digest_text, "l2_digest")
+                    framework = framework.replace(digest_text, "", 1)
                 inject(None, None, framework, "memory_framework")
             users = [content_text(message.get("content")) for message in messages if message.get("role") == "user"]
             experience = snapshot.render_experience()

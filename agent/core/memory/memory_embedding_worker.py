@@ -81,7 +81,7 @@ class MemoryEmbeddingWorker:
             if len(batch) >= self.config.embedding_batch_size:
                 break
         if not batch:
-            return EmbeddingResultItem()
+            return self._embed_episodes_once(scope=scope)
         attribution = {}
         with self.storage.db.read() as conn:
             for card, text in batch:
@@ -147,6 +147,7 @@ class MemoryEmbeddingWorker:
                             }
                         ),
                         expected_revision=current.revision,
+                        now=current.updated_at,
                     )
                     stored += 1
                     results.append(dict(card_id=old.card_id, status="updated", dimensions=len(vector)))
@@ -161,6 +162,89 @@ class MemoryEmbeddingWorker:
             for key in keys:
                 count = self._failures.get(key, (0, 0))[0] + 1
                 self._failures[key] = (count, self.clock() + self.config.embedding_backoff_seconds * self.config.embedding_backoff_multiplier ** (count - 1))
+            return EmbeddingResultItem(errors=1)
+        finally:
+            with _LOCK:
+                _INFLIGHT.difference_update(keys)
+
+    def _embed_episodes_once(self, *, scope=None) -> EmbeddingResultItem:
+        from agent.core.storage.sqlite.memory_episodes import (
+            backfill_episodes,
+            cached_episode_embedding,
+            put_episode_embedding,
+            query_all_episodes,
+        )
+
+        scope_key = scope.storage_key if scope is not None else None
+        with self.storage.db.write() as conn:
+            backfill_episodes(conn, scope_key=scope_key)
+        with self.storage.db.read() as conn:
+            episodes = query_all_episodes(conn, scope_key=scope_key)
+        if not episodes:
+            return EmbeddingResultItem()
+        batch = []
+        keys = []
+        batch_scope = scope_key
+        for ep in episodes:
+            if batch_scope is not None and ep.scope_key != batch_scope:
+                continue
+            key = (
+                str(self.storage.db.path),
+                "episode:" + ep.episode_id,
+                ep.updated_at,
+                self.embedding.model,
+            )
+            count, due = self._failures.get(key, (0, 0))
+            if (
+                cached_episode_embedding(ep, self.embedding.model) is not None
+                or not ep.search_text.strip()
+                or count >= self.config.embedding_max_attempts
+                or self.clock() < due
+            ):
+                continue
+            with _LOCK:
+                if key in _INFLIGHT:
+                    continue
+                _INFLIGHT.add(key)
+            if batch_scope is None:
+                batch_scope = ep.scope_key
+            batch.append(ep)
+            keys.append(key)
+            if len(batch) >= self.config.embedding_batch_size:
+                break
+        if not batch:
+            return EmbeddingResultItem()
+        stored = 0
+        try:
+            vectors = self.embedding.embed_batch([ep.search_text for ep in batch])
+            if len(vectors) != len(batch):
+                raise ValueError("episode embedding batch size mismatch")
+            dimensions = getattr(self.embedding, "dimensions", None)
+            checked = []
+            for vector in vectors:
+                checked.append(validate_vector(vector, dimensions=dimensions))
+                dimensions = len(checked[-1])
+            with self.storage.db.write() as conn:
+                for ep, vector in zip(batch, checked):
+                    if put_episode_embedding(
+                        conn,
+                        ep.episode_id,
+                        scope_key=ep.scope_key,
+                        expected_search_text=ep.search_text,
+                        model=self.embedding.model,
+                        vector=vector,
+                    ):
+                        stored += 1
+            return EmbeddingResultItem(embedded=stored)
+        except Exception:
+            for key in keys:
+                count = self._failures.get(key, (0, 0))[0] + 1
+                self._failures[key] = (
+                    count,
+                    self.clock()
+                    + self.config.embedding_backoff_seconds
+                    * self.config.embedding_backoff_multiplier ** (count - 1),
+                )
             return EmbeddingResultItem(errors=1)
         finally:
             with _LOCK:

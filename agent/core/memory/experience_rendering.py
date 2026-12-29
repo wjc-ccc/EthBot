@@ -9,6 +9,8 @@ _FENCE_TAGS = (
     "memory-preferences",
     "memory-facts",
     "memory-experiences",
+    "memory-episodes",
+    "memory-digest",
 )
 
 
@@ -37,6 +39,16 @@ def facts_block(entries, *, note=None) -> str:
 def experience_block(entries, *, note=None) -> str:
     note = PromptConfig().memory_experience_note if note is None else note
     return "<memory-experiences>\n" + note + "\n" + "\n\n".join(entries) + "\n</memory-experiences>"
+
+
+def episodes_block(entries, *, note=None) -> str:
+    note = PromptConfig().memory_episodes_note if note is None else note
+    return "<memory-episodes>\n" + note + "\n" + "\n\n".join(entries) + "\n</memory-episodes>"
+
+
+def digest_block(content: str, *, note=None) -> str:
+    note = PromptConfig().memory_digest_note if note is None else note
+    return "<memory-digest>\n" + note + "\n" + sanitize_memory_tags(content) + "\n</memory-digest>"
 
 
 def experience_content(values) -> str:

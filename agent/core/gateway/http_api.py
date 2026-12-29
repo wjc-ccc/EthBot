@@ -52,11 +52,19 @@ from pydantic import ValidationError
 from agent.types.perception.trace import PerceptionTurnTrace
 from ..gateway.session_key import build_session_key
 from agent.core.memory.memory_scope import build_memory_scope
-from ..storage.sqlite.catalog import CatalogError, list_catalog, read_table_page
+from ..storage.sqlite.catalog import CatalogError, list_catalog, open_readonly, read_table_page
 from .gateway import Gateway
 from .trace_modules import list_modules, list_traces, perception_summary
+from .trace_visualizer import render_trace_visualizer_html
 from agent.types.model_usage import cache_hit_rate
-from .memory_trace_queries import trace_detail, run_detail, source_detail, list_runs
+from .memory_trace_queries import (
+    extract_funnel_from_steps,
+    list_runs,
+    run_detail,
+    source_detail,
+    trace_detail,
+    trace_funnel,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +89,16 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self._send_cors()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_html(self, html: str, status: int = 200) -> None:
+        body = html.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         self._send_cors()
         self.end_headers()
         self.wfile.write(body)
@@ -252,9 +270,17 @@ class _Handler(BaseHTTPRequestHandler):
             self._handle_debug_trace_modules()
         elif path == "/api/debug/traces":
             self._handle_debug_traces(query)
+        elif path in ("/debug/traces", "/api/debug/traces/view"):
+            self._handle_debug_trace_visualizer()
         elif path == "/api/debug/traces/perception/context":
             self._handle_debug_request_context(query)
-        elif path in ("/api/debug/traces/memory", "/api/debug/traces/memory/run", "/api/debug/traces/memory/runs", "/api/debug/traces/memory/source"):
+        elif path in (
+            "/api/debug/traces/memory",
+            "/api/debug/traces/memory/funnel",
+            "/api/debug/traces/memory/run",
+            "/api/debug/traces/memory/runs",
+            "/api/debug/traces/memory/source",
+        ):
             self._handle_debug_memory_trace(query, path)
         else:
             self._send_json({"error": f"unknown path: {path}"}, status=404)
@@ -493,6 +519,29 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._send_json(turn)
 
+    def _lookup_memory_trace_id(self, turn_id: str | None) -> str | None:
+        if not turn_id:
+            return None
+        path = self.server.observe_databases.get("agent")
+        if path is None and self.server.storage is not None:
+            path = getattr(getattr(self.server.storage, "db", None), "path", None)
+        if path is None or not Path(path).is_file():
+            return None
+        conn = open_readonly(Path(path))
+        try:
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_traces'"
+            ).fetchone()
+            if not has_table:
+                return None
+            row = conn.execute(
+                "SELECT trace_id FROM memory_traces WHERE turn_id=? LIMIT 1",
+                (turn_id,),
+            ).fetchone()
+            return str(row[0]) if row and row[0] else None
+        finally:
+            conn.close()
+
     def _handle_debug_trace(self, query: dict) -> None:
         if not self._require_debug():
             return
@@ -525,8 +574,10 @@ class _Handler(BaseHTTPRequestHandler):
             selected = {**selected,
                 "cache_hit_rate": cache_hit_rate((call.get("input_token_count"), call.get("cached_input_tokens")) for call in main),
                 "calls": [{**call, "cache_hit_rate": cache_hit_rate([(call.get("input_token_count"), call.get("cached_input_tokens"))])} for call in selected["calls"]]}
+        effective_turn_id = turn_id or (latest.trace_id if latest else None)
         self._send_json({
-            "turn_id": turn_id or (latest.trace_id if latest else None),
+            "turn_id": effective_turn_id,
+            "memory_trace_id": self._lookup_memory_trace_id(effective_turn_id),
             "trace": {"trace_id": payload.get("trace_id")} if payload else None,
             "summary": perception_summary(payload),
             "window": trace.snapshot().model_dump(mode="json") if trace else None,
@@ -534,6 +585,11 @@ class _Handler(BaseHTTPRequestHandler):
             "build": selected,
             "unavailable_reason": "summary_not_saved" if not builds else "iteration_not_found" if selected is None else None,
         })
+
+    def _handle_debug_trace_visualizer(self) -> None:
+        if not self._require_debug():
+            return
+        self._send_html(render_trace_visualizer_html())
 
     def _handle_debug_request_context(self, query: dict) -> None:
         if not self._require_debug():
@@ -597,7 +653,9 @@ class _Handler(BaseHTTPRequestHandler):
             if path is None or not Path(path).is_file():
                 raise CatalogError("unknown database")
             trace_id = str(query.get("trace_id") or "")
-            if route.endswith("/runs"):
+            if route.endswith("/funnel"):
+                payload = trace_funnel(path, trace_id)
+            elif route.endswith("/runs"):
                 payload = list_runs(path, card_id=str(query.get("card_id") or ""), job_id=str(query.get("job_id") or ""),
                     run_id=str(query.get("run_id") or ""), limit=int(query.get("limit") or self.server.config.default_page_size), offset=int(query.get("offset") or 0), config=self.server.config)
             elif route.endswith("/run"):
@@ -649,14 +707,24 @@ class _Handler(BaseHTTPRequestHandler):
             return
         source = FrontierChannel.build_source(query)
         scope = build_memory_scope(source)
+        query_text = str(query.get("query") or "")
         snapshot = memory_context.freeze(
-            scope, session_id=str(query.get("session_id") or "debug-preview"), persist=False
+            scope,
+            session_id=str(query.get("session_id") or "debug-preview"),
+            query=query_text,
+            persist=False,
         )
+        funnel_data = extract_funnel_from_steps(getattr(snapshot, "trace_steps", ()))
         self._send_json({
             "scope_kind": scope.scope_kind,
             "scope_key": scope.storage_key,
+            "query": query_text,
             "snapshot": snapshot.model_dump(mode="json"),
             "rendered": [block.model_dump(mode="json") for block in snapshot.render()],
+            "recall_funnel": funnel_data["recall_funnel"],
+            "entered_context": funnel_data["entered_context"],
+            "all_cards": funnel_data["all_cards"],
+            "all_episodes_summary": funnel_data["all_episodes_summary"],
         })
 
     def _handle_sse(self) -> None:
