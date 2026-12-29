@@ -140,14 +140,133 @@ def _run_summary(conn, run):
         job_ids=list(run.job_ids), turn_ids=turns, shared=len(turns)>1, error=run.error)
 
 
+def extract_funnel_from_steps(steps) -> dict:
+    """Extract 8-stage recall_funnel, entered_context, all_cards, and all_episodes_summary from MemoryStep list/dicts."""
+    recall_funnel = None
+    all_cards = []
+    all_episodes_summary = None
+    entered_context = None
+
+    for step in steps:
+        name = step.name if hasattr(step, "name") else step.get("name")
+        outputs = step.outputs if hasattr(step, "outputs") else (step.get("outputs") or {})
+        if not isinstance(outputs, dict):
+            continue
+        if name == "memory.recall":
+            if outputs.get("recall_funnel") is not None:
+                recall_funnel = outputs["recall_funnel"]
+            if outputs.get("all_cards") is not None:
+                all_cards = outputs["all_cards"]
+            if outputs.get("all_episodes_summary") is not None:
+                all_episodes_summary = outputs["all_episodes_summary"]
+        elif name == "memory.freeze":
+            if outputs.get("entered_context") is not None:
+                entered_context = outputs["entered_context"]
+
+    if entered_context is None:
+        entered_context = []
+        for step in steps:
+            name = step.name if hasattr(step, "name") else step.get("name")
+            status = step.status if hasattr(step, "status") else step.get("status")
+            outputs = step.outputs if hasattr(step, "outputs") else (step.get("outputs") or {})
+            if not isinstance(outputs, dict):
+                continue
+            if name == "markdown.read" and status == "loaded":
+                content = str(outputs.get("content") or "")
+                entered_context.append(
+                    {
+                        "reference": outputs.get("source_ref"),
+                        "layer": "DOC",
+                        "block": "memory_manual",
+                        "kind": "document",
+                        "title": outputs.get("source_ref") or "document",
+                        "char_count": len(content),
+                        "content_preview": content[:300],
+                        "reason": "loaded_document",
+                        "retrieval_mode": "static_doc",
+                        "scores": None,
+                    }
+                )
+            elif name == "memory.pinned_preferences":
+                for item in outputs.get("selected", []):
+                    content = str(item.get("content") or "")
+                    entered_context.append(
+                        {
+                            "reference": item.get("source_ref"),
+                            "layer": "L3",
+                            "block": "memory_preferences",
+                            "kind": "stable_preference",
+                            "title": item.get("source_ref") or "pinned",
+                            "char_count": len(content),
+                            "content_preview": content[:300],
+                            "reason": "pinned_in_l3",
+                            "retrieval_mode": "pinned_l3",
+                            "scores": {"final_score": 1.0},
+                        }
+                    )
+            elif name == "memory.recall":
+                for item in outputs.get("selected", []):
+                    ref = str(item.get("source_ref") or "")
+                    content = str(item.get("content") or "")
+                    is_ep = ref.startswith("message:")
+                    entered_context.append(
+                        {
+                            "reference": ref,
+                            "layer": "L0" if is_ep else "L1",
+                            "block": "memory_episodes" if is_ep else "memory_facts",
+                            "kind": "episode" if is_ep else "card",
+                            "title": ref,
+                            "char_count": len(content),
+                            "content_preview": content[:300],
+                            "reason": "entered_memory_episodes" if is_ep else "entered_memory_facts",
+                            "retrieval_mode": "unknown",
+                            "scores": None,
+                        }
+                    )
+
+    return {
+        "recall_funnel": recall_funnel,
+        "entered_context": entered_context,
+        "all_cards": all_cards,
+        "all_episodes_summary": all_episodes_summary,
+    }
+
+
 def trace_detail(path, trace_id):
     with closing(open_readonly(path)) as conn:
         conn.execute("BEGIN")
-        trace = _trace(conn,trace_id)
-        runs = _foreground_runs(conn,trace_id)
-        return dict(trace={**_trace_row(conn,trace), "scope_key":trace["scope_key"], "turn_status":trace["status"]}, summary=_summary(conn,trace,runs),
-            runs=[_run_summary(conn,run) for run in runs],
-            steps=_candidate_steps(conn,trace,runs))
+        trace = _trace(conn, trace_id)
+        runs = _foreground_runs(conn, trace_id)
+        steps = _candidate_steps(conn, trace, runs)
+        funnel_data = extract_funnel_from_steps(steps)
+        return dict(
+            trace={**_trace_row(conn, trace), "scope_key": trace["scope_key"], "turn_status": trace["status"]},
+            summary=_summary(conn, trace, runs),
+            runs=[_run_summary(conn, run) for run in runs],
+            steps=steps,
+            recall_funnel=funnel_data["recall_funnel"],
+            entered_context=funnel_data["entered_context"],
+            all_cards=funnel_data["all_cards"],
+            all_episodes_summary=funnel_data["all_episodes_summary"],
+        )
+
+
+def trace_funnel(path, trace_id):
+    """Focused read of 8-stage elimination funnel, final entered context, and all_cards inventory."""
+    with closing(open_readonly(path)) as conn:
+        conn.execute("BEGIN")
+        trace = _trace(conn, trace_id)
+        runs = _foreground_runs(conn, trace_id)
+        raw_steps = [step for run in runs for step in run.steps]
+        funnel_data = extract_funnel_from_steps(raw_steps)
+        return dict(
+            trace={**_trace_row(conn, trace), "scope_key": trace["scope_key"], "turn_status": trace["status"]},
+            summary=_summary(conn, trace, runs),
+            recall_funnel=funnel_data["recall_funnel"],
+            entered_context=funnel_data["entered_context"],
+            all_cards=funnel_data["all_cards"],
+            all_episodes_summary=funnel_data["all_episodes_summary"],
+        )
 
 
 def _candidate_steps(conn, trace, runs):

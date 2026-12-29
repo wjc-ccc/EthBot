@@ -165,6 +165,7 @@ class MemoryRetriever:
         *,
         candidate_limit: int | None = None,
         query_vector=_UNSET,
+        diagnostics: dict | None = None,
     ) -> tuple[list[tuple[UserMemoryItem, dict]], dict[str, float]]:
         """共享 4-Field BM25 + Embedding 校准 RRF 混合排序；无合格向量或失败时平滑降级完整 BM25。"""
         if not cards or not query.strip():
@@ -185,6 +186,8 @@ class MemoryRetriever:
 
         vec_map: dict[str, tuple[int, float]] = {}
         raw_vector_scores: dict[str, float] = {}
+        has_embedding_ids: set[str] = set()
+        vec_full_hit_ids: set[str] = set()
         if self._embedding is not None:
             model_name = getattr(self._embedding, "model", None)
             cached = [
@@ -192,6 +195,7 @@ class MemoryRetriever:
                 for card in allowed
                 if model_name and (vector := cached_embedding(card, model_name)) is not None
             ]
+            has_embedding_ids = {card.card_id for card, _ in cached}
             if cached:
                 q_vec = self.embed_query(query) if query_vector is _UNSET else query_vector
                 if q_vec is not None:
@@ -204,6 +208,7 @@ class MemoryRetriever:
                         raw_vector_scores[card.card_id] = sim
                         if sim >= self.config.vector_min_similarity:
                             vec_hits.append((card, sim))
+                            vec_full_hit_ids.add(card.card_id)
                     vec_hits.sort(
                         key=lambda pair: (-(pair[1] * (1.08 if _entity_match(pair[0], query) else 1.0)), pair[0].card_id)
                     )
@@ -270,6 +275,15 @@ class MemoryRetriever:
                 pair[0].card_id,
             )
         )
+        if diagnostics is not None:
+            diagnostics.update(
+                bm25_full={card.card_id: (rank, float(score)) for rank, (card, score) in enumerate(bm25_ranked, 1)},
+                bm25_top=dict(bm25_map),
+                has_embedding=frozenset(has_embedding_ids),
+                vec_full_hits=frozenset(vec_full_hit_ids),
+                vec_top=dict(vec_map),
+                use_rrf=use_rrf,
+            )
         return ranked, raw_vector_scores
 
     @staticmethod
@@ -626,6 +640,7 @@ class MemoryRetriever:
         *,
         candidate_limit: int | None = None,
         query_vector=_UNSET,
+        diagnostics: dict | None = None,
     ) -> tuple[list[tuple], dict[str, float]]:
         """Calibrated BM25 + dense embedding hybrid ranking for L0 verbatim episodes."""
         from .memory_episodes import cached_episode_embedding
@@ -643,6 +658,8 @@ class MemoryRetriever:
 
         vec_map: dict[str, tuple[int, float]] = {}
         raw_vec_scores: dict[str, float] = {}
+        has_embedding_ids: set[str] = set()
+        vec_full_hit_ids: set[str] = set()
         if self._embedding is not None:
             model_name = getattr(self._embedding, "model", None)
             cached = [
@@ -650,6 +667,7 @@ class MemoryRetriever:
                 for ep in episodes
                 if model_name and (vec := cached_episode_embedding(ep, model_name)) is not None
             ]
+            has_embedding_ids = {ep.episode_id for ep, _ in cached}
             if cached:
                 q_vec = self.embed_query(query) if query_vector is _UNSET else query_vector
                 if q_vec is not None:
@@ -662,6 +680,7 @@ class MemoryRetriever:
                         raw_vec_scores[ep.episode_id] = sim
                         if sim >= self.config.episode_vector_min_similarity:
                             vec_hits.append((ep, sim))
+                            vec_full_hit_ids.add(ep.episode_id)
                     vec_hits.sort(key=lambda pair: (-pair[1], -pair[0].occurred_at, pair[0].episode_id))
                     vec_top = vec_hits[:candidate_limit]
                     vec_map = {
@@ -671,10 +690,19 @@ class MemoryRetriever:
 
         by_id = {ep.episode_id: ep for ep in episodes}
         merged_ids = set(bm25_map) | set(vec_map)
+        use_rrf = bool(vec_map)
+        if diagnostics is not None:
+            diagnostics.update(
+                bm25_full={ep.episode_id: (rank, float(score)) for rank, (ep, score) in enumerate(bm25_ranked, 1)},
+                bm25_top=dict(bm25_map),
+                has_embedding=frozenset(has_embedding_ids),
+                vec_full_hits=frozenset(vec_full_hit_ids),
+                vec_top=dict(vec_map),
+                use_rrf=use_rrf,
+            )
         if not merged_ids:
             return [], raw_vec_scores
 
-        use_rrf = bool(vec_map)
         rrf_k = self.config.rrf_k
         thresh = self.config.episode_vector_min_similarity
         thresh_span = max(1e-6, 1.0 - thresh)
@@ -980,6 +1008,7 @@ class MemoryRetriever:
     ) -> tuple[tuple[MemorySearchHit, ...], list[dict], tuple[MemorySearchHit, ...], list[dict], tuple[str, ...], dict]:
         """Unified L1+L0 recall with Stage 1 MemR3 intent routing, HippoRAG 2 PPR, and Stage 6 recognition reranker."""
         from agent.core.memory.memory_intent import analyze_query_intent
+        from agent.core.memory.memory_recall_funnel import FunnelInputs, build_recall_funnel
 
         self._require_scope(scope)
         limit = self.context_config.experience_limit if limit is None else limit
@@ -987,6 +1016,28 @@ class MemoryRetriever:
         episode_max_chars = self.context_config.episode_max_chars if episode_max_chars is None else episode_max_chars
         terms = _terms(query, config=self.config)
         intent = analyze_query_intent(query)
+        cand_limit = (
+            self.config.rrf_list_candidate_limit
+            if intent.wants_list_or_aggregation
+            else self.config.rrf_candidate_limit
+        )
+        is_personal = is_personal_scope(scope)
+        if exclude_card_ids is None:
+            excluded = (
+                {hit.card_id for hit in self.pinned_preferences(scope) if hit.card_id}
+                if is_personal
+                else set()
+            )
+        else:
+            excluded = {cid for cid in exclude_card_ids if cid}
+
+        all_scope_cards = list(self._all_scope_cards(scope))
+        all_scope_episodes = (
+            self._load_episodes_readonly(scope, exclude_session_id=None)
+            if is_personal
+            else ()
+        )
+
         empty_s6 = {
             "enabled": True,
             "mode": "hipporag2_ppr_intent_fallback",
@@ -996,42 +1047,84 @@ class MemoryRetriever:
             "rerank_changes": 0,
             "l0_selected": 0,
         }
-        if not is_personal_scope(scope) or not query.strip():
+        if not is_personal or not query.strip():
+            recall_funnel, all_cards_inv, all_ep_summary = build_recall_funnel(
+                FunnelInputs(
+                    query=query,
+                    terms=terms,
+                    intent=intent,
+                    is_personal=is_personal,
+                    all_cards=all_scope_cards,
+                    all_episodes=all_scope_episodes,
+                    pinned_card_ids=frozenset(excluded),
+                    exclude_session_id=exclude_session_id,
+                    requested_subjects=frozenset(),
+                    allowed_l1_ids=frozenset(),
+                    l1_limit=limit,
+                    l0_limit=episode_limit,
+                    episode_max_chars=episode_max_chars,
+                    rrf_pool_limit=cand_limit,
+                    l1_pool_cap=intent.l1_pool_limit,
+                    l0_pool_cap=intent.l0_pool_limit,
+                    config=self.config,
+                    embedding_enabled=self._embedding is not None,
+                    embedding_model=getattr(self._embedding, "model", None) if self._embedding is not None else None,
+                    query_vector_available=False,
+                    graph_expansion_enabled=self.config.graph_expansion_enabled,
+                    reranker_enabled=bool(self._reranker is not None and self.config.reranker_enabled),
+                    experience_maturity_enabled=self._experience_config.enabled,
+                )
+            )
+            empty_s6["recall_funnel"] = recall_funnel
+            empty_s6["all_cards"] = all_cards_inv
+            empty_s6["all_episodes_summary"] = all_ep_summary
             return (), [], (), [], terms, empty_s6
 
         q_vec = self.embed_query(query) if query_vector is _UNSET else query_vector
 
-        if exclude_card_ids is None:
-            excluded = {hit.card_id for hit in self.pinned_preferences(scope) if hit.card_id}
-        else:
-            excluded = {cid for cid in exclude_card_ids if cid}
-
-        cards = list(self._cards(scope))
+        cards = [c for c in all_scope_cards if c.status.value in ("active", "disabled")]
         eligible = [card for card in cards if card.status.value == "active" and card.card_id not in excluded]
         requested = {c.payload.get("subject") for c in eligible if _entity_match(c, query)}
         allowed_l1 = [card for card in eligible if _card_subject_allowed(card, requested)]
+        l1_pool_cap = max(intent.l1_pool_limit, 20) if requested else intent.l1_pool_limit
+        l0_pool_cap = max(intent.l0_pool_limit, 12) if requested else intent.l0_pool_limit
 
-        cand_limit = (
-            self.config.rrf_list_candidate_limit
-            if intent.wants_list_or_aggregation
-            else self.config.rrf_candidate_limit
-        )
+        l1_diag: dict = {}
         l1_hybrid: list[tuple[UserMemoryItem, dict]] = []
         l1_raw_vec: dict[str, float] = {}
         if limit > 0 and eligible:
             l1_hybrid, l1_raw_vec = self._rank_hybrid(
-                eligible, query, candidate_limit=cand_limit, query_vector=q_vec
+                eligible, query, candidate_limit=cand_limit, query_vector=q_vec, diagnostics=l1_diag
             )
+        l1_rrf_map = {
+            card.card_id: {
+                "score": float(meta["score"]),
+                "rank": rank,
+                "retrieval_mode": meta["retrieval_mode"],
+            }
+            for rank, (card, meta) in enumerate(l1_hybrid, 1)
+        }
 
         episodes = ()
+        l0_diag: dict = {}
         l0_pre: list[tuple] = []
         l0_raw_vec: dict[str, float] = {}
         if episode_limit > 0 and episode_max_chars > 0:
-            episodes = self._load_episodes_readonly(scope, exclude_session_id=exclude_session_id)
+            episodes = tuple(
+                ep for ep in all_scope_episodes if not exclude_session_id or ep.session_id != exclude_session_id
+            )
             if episodes:
                 l0_pre, l0_raw_vec = self._rank_episodes_hybrid(
-                    episodes, query, candidate_limit=cand_limit, query_vector=q_vec
+                    episodes, query, candidate_limit=cand_limit, query_vector=q_vec, diagnostics=l0_diag
                 )
+        l0_rrf_map = {
+            row[0].episode_id: {
+                "score": float(row[1]),
+                "rank": rank,
+                "retrieval_mode": row[6],
+            }
+            for rank, row in enumerate(l0_pre, 1)
+        }
 
         # Stage 6a: Joint HippoRAG 2 Entity-Bridge 1-hop Local PPR across allowed L1 cards + L0 episodes
         ppr_scores: dict[str, float] = {}
@@ -1063,6 +1156,7 @@ class MemoryRetriever:
 
         l1_expanded = 0
         l1_rerank_changes = 0
+        l1_pre_ppr_ids = {card.card_id for card, _ in l1_hybrid}
         if l1_hybrid:
             l1_hybrid, l1_expanded, l1_rerank_changes = self._apply_l1_ppr_expansion(
                 allowed_l1,
@@ -1073,9 +1167,16 @@ class MemoryRetriever:
                 ppr_weight_multiplier=intent.ppr_weight_multiplier,
                 preference_boost=intent.preference_boost,
             )
+        ppr_bridged_l1_ids = {
+            card.card_id
+            for card, meta in l1_hybrid
+            if card.card_id not in l1_pre_ppr_ids or meta.get("retrieval_mode") == "graph_bridge"
+        }
+        l1_post_ppr_scores = {card.card_id: float(meta["score"]) for card, meta in l1_hybrid}
 
         # Pre-score L0 candidates with PPR so newly bridged episodes can enter the Stage 6 recognition pool
         l0_stage6_preview: list[tuple] = []
+        l0_pre_ids = {row[0].episode_id for row in l0_pre}
         if episode_limit > 0 and episode_max_chars > 0 and episodes and (l0_pre or ppr_scores):
             l0_stage6_preview, _, _ = self._score_episode_stage6_candidates(
                 episodes,
@@ -1085,12 +1186,21 @@ class MemoryRetriever:
                 ppr_scores=ppr_scores,
                 ppr_weight_multiplier=intent.ppr_weight_multiplier,
             )
+        ppr_bridged_l0_ids = {
+            row[0].episode_id
+            for row in l0_stage6_preview
+            if row[0].episode_id not in l0_pre_ids or row[7] == "graph_bridge"
+        }
+        l0_post_ppr_scores = {row[0].episode_id: float(row[1]) for row in l0_stage6_preview}
 
         # Stage 6b: Optional Lightweight Recognition-Memory Reranker (MemR3 / HippoRAG 2) with deterministic fallback
         stage6_mode = "hipporag2_ppr_intent_fallback"
         recognition_ep_scores: dict[str, float] = {}
         reranker_selected_count = 0
         reranker_error = None
+        reranker_used = False
+        rerank_ordered_keys: tuple[str, ...] = ()
+        rerank_scores: dict[str, float] = {}
         total_pool_size = len(l1_hybrid) + len(l0_stage6_preview)
         if (
             self._reranker is not None
@@ -1103,9 +1213,6 @@ class MemoryRetriever:
             with self.db.read() as conn:
                 msg_chrono = message_chronology_map(conn, scope.storage_key)
             ep_order_map = {ep.episode_id: idx for idx, ep in enumerate(episodes, 1)}
-
-            l1_pool_cap = max(intent.l1_pool_limit, 20) if requested else intent.l1_pool_limit
-            l0_pool_cap = max(intent.l0_pool_limit, 12) if requested else intent.l0_pool_limit
 
             pool: list[RerankCandidate] = []
             for idx, (card, meta) in enumerate(l1_hybrid[:l1_pool_cap], 1):
@@ -1150,6 +1257,8 @@ class MemoryRetriever:
             )
             reranker_error = rerank_res.error
             if rerank_res.used_llm and rerank_res.ordered_keys:
+                reranker_used = True
+                rerank_ordered_keys = tuple(rerank_res.ordered_keys)
                 stage6_mode = "hipporag2_ppr_recognition_rerank"
                 reranker_selected_count = len(rerank_res.ordered_keys)
                 max_l1_sc = max((float(m["score"]) for _, m in l1_hybrid), default=0.0)
@@ -1160,6 +1269,7 @@ class MemoryRetriever:
                 card_recog: dict[str, float] = {}
                 for pos, key in enumerate(rerank_res.ordered_keys, 1):
                     recog_score = unified_max * max(1.05, 2.6 - 0.10 * (pos - 1))
+                    rerank_scores[key] = recog_score
                     if key.startswith("card:"):
                         card_recog[key[5:]] = recog_score
                     elif key.startswith("ep:"):
@@ -1200,6 +1310,7 @@ class MemoryRetriever:
 
         l0_hits: tuple[MemorySearchHit, ...] = ()
         l0_candidates: list[dict] = []
+        covered_msg_ids: tuple[str, ...] = ()
         stage6_meta = dict(empty_s6)
         stage6_meta["mode"] = stage6_mode
         if episode_limit > 0 and episode_max_chars > 0 and episodes and (l0_pre or ppr_scores):
@@ -1244,6 +1355,74 @@ class MemoryRetriever:
                 reranker_selected=reranker_selected_count,
                 reranker_error=reranker_error,
             )
+
+        episode_used_chars = sum(len(hit.content or "") + 64 for hit in l0_hits)
+        l1_selected_ids = frozenset(hit.card_id for hit in l1_hits if hit.card_id)
+        l0_selected_ids = frozenset(c["episode_id"] for c in l0_candidates if c.get("selected") and c.get("episode_id"))
+        recall_funnel, all_cards_inv, all_ep_summary = build_recall_funnel(
+            FunnelInputs(
+                query=query,
+                terms=terms,
+                intent=intent,
+                is_personal=is_personal,
+                all_cards=all_scope_cards,
+                all_episodes=all_scope_episodes,
+                pinned_card_ids=frozenset(excluded),
+                exclude_session_id=exclude_session_id,
+                requested_subjects=frozenset(str(s) for s in requested if s),
+                allowed_l1_ids=frozenset(c.card_id for c in allowed_l1),
+                l1_limit=limit,
+                l0_limit=episode_limit,
+                episode_max_chars=episode_max_chars,
+                rrf_pool_limit=cand_limit,
+                l1_pool_cap=l1_pool_cap,
+                l0_pool_cap=l0_pool_cap,
+                config=self.config,
+                l1_bm25_full=l1_diag.get("bm25_full", {}),
+                l1_bm25_top=l1_diag.get("bm25_top", {}),
+                l0_bm25_full=l0_diag.get("bm25_full", {}),
+                l0_bm25_top=l0_diag.get("bm25_top", {}),
+                embedding_enabled=self._embedding is not None,
+                embedding_model=getattr(self._embedding, "model", None) if self._embedding is not None else None,
+                query_vector_available=q_vec is not None,
+                l1_has_embedding=l1_diag.get("has_embedding", frozenset()),
+                l1_raw_vec=l1_raw_vec,
+                l1_vec_full_hits=l1_diag.get("vec_full_hits", frozenset()),
+                l1_vec_top=l1_diag.get("vec_top", {}),
+                l0_has_embedding=l0_diag.get("has_embedding", frozenset()),
+                l0_raw_vec=l0_raw_vec,
+                l0_vec_full_hits=l0_diag.get("vec_full_hits", frozenset()),
+                l0_vec_top=l0_diag.get("vec_top", {}),
+                use_rrf_l1=bool(l1_diag.get("use_rrf", False)),
+                use_rrf_l0=bool(l0_diag.get("use_rrf", False)),
+                l1_rrf=l1_rrf_map,
+                l0_rrf=l0_rrf_map,
+                graph_expansion_enabled=self.config.graph_expansion_enabled,
+                bridge_entities=bridge_entities,
+                ppr_scores=ppr_scores,
+                ppr_bridged_l1_ids=frozenset(ppr_bridged_l1_ids),
+                ppr_bridged_l0_ids=frozenset(ppr_bridged_l0_ids),
+                l1_post_ppr_scores=l1_post_ppr_scores,
+                l0_post_ppr_scores=l0_post_ppr_scores,
+                stage6_mode=stage6_mode,
+                reranker_enabled=bool(self._reranker is not None and self.config.reranker_enabled),
+                reranker_used=reranker_used,
+                reranker_error=reranker_error,
+                rerank_ordered_keys=rerank_ordered_keys,
+                rerank_scores=rerank_scores,
+                rerank_changes=int(stage6_meta.get("rerank_changes", 0)),
+                l1_candidates=l1_candidates,
+                l0_candidates=l0_candidates,
+                l1_selected_ids=l1_selected_ids,
+                l0_selected_ids=l0_selected_ids,
+                covered_message_ids=frozenset(covered_msg_ids),
+                episode_used_chars=episode_used_chars,
+                experience_maturity_enabled=self._experience_config.enabled,
+            )
+        )
+        stage6_meta["recall_funnel"] = recall_funnel
+        stage6_meta["all_cards"] = all_cards_inv
+        stage6_meta["all_episodes_summary"] = all_ep_summary
 
         return l1_hits, l1_candidates, l0_hits, l0_candidates, terms, stage6_meta
 
@@ -1476,6 +1655,11 @@ class MemoryRetriever:
         where="scope_key=? AND status IN ('active','disabled')";args=[scope.storage_key]
         if kind: where+=' AND kind=?';args.append(kind)
         with self.db.read() as conn: return query_user_memories(conn,where,tuple(args))
+
+    def _all_scope_cards(self, scope):
+        from .memory_store import query_user_memories
+        with self.db.read() as conn:
+            return query_user_memories(conn, "scope_key=? ORDER BY card_id ASC", (scope.storage_key,))
 
     @staticmethod
     def _experience_text(item):

@@ -35,13 +35,18 @@ class PerceptionTrace:
             self._put(turn.model_copy(update={"builds": tuple(
                 build.model_copy(update=changes) if build.iteration == iteration else build for build in turn.builds)}))
 
-    def record(self, result: PerceptionResult, *, iteration: int | None = None, records=()):
+    def record(self, result: PerceptionResult, *, iteration: int | None = None, records=(), memory_recall=None):
         with self._lock:
             identity = result.metrics.trace_id
             previous = self._find(identity)
             builds = previous.builds if previous else ()
             iteration = iteration or max((build.iteration for build in builds), default=0) + 1
-            build = PerceptionBuildSummary(iteration=iteration, records=tuple(records), **result.metrics.model_dump())
+            build = PerceptionBuildSummary(
+                iteration=iteration,
+                records=tuple(records),
+                memory_recall=memory_recall,
+                **result.metrics.model_dump(),
+            )
             self._put(PerceptionTurnTrace(trace_id=identity, builds=tuple(sorted(
                 (*[item for item in builds if item.iteration != iteration], build), key=lambda item: item.iteration))))
 
@@ -71,7 +76,8 @@ class PerceptionTrace:
                 fields["build_duration_ms"] = duration_ms
             failed = PerceptionBuildSummary(iteration=iteration, status="failed", error_text=error,
                 records=previous.records if previous else (),
-                calls=previous.calls if previous else (), **fields)
+                calls=previous.calls if previous else (),
+                memory_recall=previous.memory_recall if previous else None, **fields)
             self._put(turn.model_copy(update={"builds": tuple(sorted(
                 (*[build for build in turn.builds if build.iteration != iteration], failed), key=lambda build: build.iteration))}))
 

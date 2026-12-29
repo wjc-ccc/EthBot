@@ -144,7 +144,17 @@ class PerceptionBuilder:
             output_token_limit=self.config.output_token_limit,
         )
         if self._trace is not None:
-            self._trace.record(result, iteration=iteration, records=graded.records)
+            memory_recall = _summarize_memory_recall(
+                snapshots=snapshots,
+                selected=graded.selected,
+                included_experience_ids=result.included_experience_ids,
+            )
+            self._trace.record(
+                result,
+                iteration=iteration,
+                records=graded.records,
+                memory_recall=memory_recall,
+            )
         previous = self._projected_ids.get(trace_id, set())
         newly = set(result.applied_admission_message_ids) - previous
         if newly:
@@ -546,3 +556,59 @@ def _lazy_context_block(items: Sequence[ContextItem]) -> str:
 def _last_input_usage(session: Session) -> int | None:
     """Read explicit session state; missing usage stays unknown."""
     return session.last_input_tokens
+
+
+def _summarize_memory_recall(
+    *,
+    snapshots: Sequence[ContextSnapshot | None],
+    selected: Sequence[ContextItem],
+    included_experience_ids: tuple[str, ...],
+):
+    from agent.types.perception.trace import PerceptionMemoryRecallSummary
+
+    manual_injected = any(item.kind == "memory_manual" for item in selected)
+    mem_snapshot = next(
+        (
+            snapshot
+            for snapshot in snapshots
+            if snapshot is not None
+            and hasattr(snapshot, "documents")
+            and hasattr(snapshot, "pinned_preferences")
+            and hasattr(snapshot, "experience_entries")
+        ),
+        None,
+    )
+    if mem_snapshot is None:
+        return PerceptionMemoryRecallSummary(
+            auto_recall_triggered=bool(manual_injected or included_experience_ids),
+            manual_injected=manual_injected,
+            included_experience_message_ids=tuple(included_experience_ids),
+        )
+    document_count = sum(
+        1
+        for doc in getattr(mem_snapshot, "documents", ())
+        if getattr(getattr(doc, "book", None), "content", "").strip()
+    )
+    pinned = tuple(getattr(mem_snapshot, "pinned_preferences", ()) or ())
+    pinned_refs = tuple(entry.reference for entry in pinned if getattr(entry, "reference", None))
+    digest_text = str(getattr(mem_snapshot, "digest", None) or "").strip()
+    entries = tuple(getattr(mem_snapshot, "experience_entries", ()) or ())
+    recalled_experience_count = sum(1 for entry in entries if getattr(entry, "kind", None) == "reusable_experience")
+    recalled_episode_count = sum(1 for entry in entries if getattr(entry, "kind", None) == "episode")
+    recalled_fact_count = len(entries) - recalled_experience_count - recalled_episode_count
+    recalled_refs = tuple(entry.reference for entry in entries if getattr(entry, "reference", None))
+    return PerceptionMemoryRecallSummary(
+        auto_recall_triggered=bool(manual_injected or entries or included_experience_ids),
+        manual_injected=manual_injected,
+        document_count=document_count,
+        pinned_preference_count=len(pinned),
+        has_digest=bool(digest_text),
+        digest_chars=len(digest_text),
+        recalled_count=len(entries),
+        recalled_fact_count=recalled_fact_count,
+        recalled_experience_count=recalled_experience_count,
+        recalled_episode_count=recalled_episode_count,
+        recalled_refs=recalled_refs,
+        pinned_refs=pinned_refs,
+        included_experience_message_ids=tuple(included_experience_ids),
+    )
