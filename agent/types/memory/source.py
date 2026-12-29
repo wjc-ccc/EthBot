@@ -7,7 +7,7 @@ from agent.types.memory.trace import MemoryRun
 
 
 # 边界：不装载消息正文；本轮的消息、工具调用按 turn_id 从各自的表读取。
-# 关联：Gateway 生成 TurnRecord，Scheduler 据 status 决定是否排队。
+# 关联：Agent 生成 TurnRecord，Scheduler 据 status 决定是否排队。
 
 
 class TurnRecord(BaseModel):

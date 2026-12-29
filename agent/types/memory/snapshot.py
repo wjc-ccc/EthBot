@@ -120,5 +120,5 @@ class MemorySnapshot(BaseModel):
         return "\n\n".join(blocks) if blocks else None
 
     def render(self) -> tuple[ContextBlock, ...]:
-        """手册作为固定上下文；轮次经验由 Loop 写入带来源标记的会话消息。"""
+        """手册作为固定上下文；轮次经验由 Agent 写入带来源标记的会话消息。"""
         return (ContextBlock(kind="memory_manual", content=self.render_manual()),)

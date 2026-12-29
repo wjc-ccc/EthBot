@@ -11,7 +11,7 @@ def build_session_key(source: SessionSource, agent_id: str = "main") -> str:
     Group: agent:{id}:{channel}:group:{chat_id}[:user:{uid}][:thread:{tid}]
 
     DM 与 Group 都带 user：build_memory_scope 的 DM scope 按 user_id 归属，
-    同一槽位只能对应一个 scope，否则 SessionStore 会拒绝这个槽位。
+    同一槽位只能对应一个 scope，否则 SqliteSessionStore 会拒绝这个槽位。
     """
     parts = [f"agent:{agent_id}", source.channel, source.chat_type, source.chat_id]
     if source.chat_type in ("dm", "group") and source.user_id:

@@ -1,4 +1,4 @@
-"""Loop 观测载荷的统一构建位置；事件不决定审批和执行结果。"""
+"""主循环观测载荷的统一构建位置；事件不决定审批和执行结果。"""
 from __future__ import annotations
 
 from agent.types.events import LoopEvent

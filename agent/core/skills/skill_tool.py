@@ -4,7 +4,7 @@ UseSkillTool — 技能调用工具（Skill 与 Tool 体系的桥梁）
 LLM 看到 system prompt 里的 Level 1 技能摘要后，
 通过调用本工具加载某个技能的完整说明（作为工具结果回注），
 随后按说明执行任务。这样「技能调用」复用了「工具调用」的全套链路，
-Loop 无需为 Skill 单开分支。
+Agent 无需为 Skill 单开分支。
 
 可加载范围严格等于本 turn 冻结的 SkillSnapshot。
 快照里没有的技能加载不到；同 turn 内写回文件不改变已冻结的正文。

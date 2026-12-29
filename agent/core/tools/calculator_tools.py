@@ -1,7 +1,7 @@
 """
 CalculatorTool — 四则运算计算器（测试用工具）
 
-用于验证「LLM 发起工具调用 → Registry 分发 → 结果回注」完整链路。
+用于验证「LLM 发起工具调用 → Action 执行 → 结果回注」完整链路。
 出于安全考虑不用 eval：用 ast 解析表达式，只放行白名单节点
 （数字、加减乘除、取整、取余、幂、括号、abs/round/min/max/sqrt）。
 """

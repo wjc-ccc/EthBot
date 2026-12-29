@@ -1,14 +1,14 @@
 """
 BaseModel — 模型抽象基类 + 统一响应结构
 
-所有 LLM provider 必须实现此接口，对上层（core/loop）隐藏具体 API 差异：
+所有 LLM provider 必须实现此接口，对上层（Agent）隐藏具体 API 差异：
     chat(messages, tools=None) -> ModelResponse
 
 messages 格式遵循 OpenAI 标准：[{"role": "user", "content": "..."}]
 tools    格式遵循 OpenAI function calling：[{"type": "function", "function": {...}}]
 
 设计要点：
-    - Loop 不直接解析各家 SDK 的响应对象，只认 ModelResponse / ToolCallRequest
+    - Agent 不直接解析各家 SDK 的响应对象，只认 ModelResponse / ToolCallRequest
     - 是否支持工具调用由具体 provider 决定；不支持时返回纯文本即可
 """
 from __future__ import annotations

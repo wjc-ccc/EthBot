@@ -1,5 +1,5 @@
 """
-Gateway / AgentLoop / Tool / Skill 全链路测试
+Gateway / Agent / Tool / Skill 全链路测试
 
 用 MockModel 替代真实 LLM，覆盖：
     1. session_key 构建公式
@@ -8,8 +8,8 @@ Gateway / AgentLoop / Tool / Skill 全链路测试
     4. calculator 工具（含安全拦截）
     5. SkillRegistry + use_skill 工具
     6. PerceptionBuilder 的 OpenAI 协议映射
-    7. AgentLoop 多步工具循环（mock：先调工具再给文本）
-    8. AgentLoop 容错（模型异常 → 重试 → error；超迭代 → 兜底）
+    7. Agent 多步工具循环（mock：先调工具再给文本）
+    8. Agent 容错（模型异常 → 重试 → error；超迭代 → 兜底）
     9. Gateway 总线回路（ask 同步问答、/new 短路、同 key 串行）
 
 运行：.venv/Scripts/python.exe -m pytest tests/test_gateway_loop.py -v
@@ -230,7 +230,7 @@ def test_perception_engine_injects_skill_summary_and_ephemeral():
     assert messages[-1] == {"role": "user", "content": "hi"}
 
 
-# ================= 7. AgentLoop 多步工具循环 =================
+# ================= 7. Agent 多步工具循环 =================
 def _make_agent(script) -> tuple[Agent, EventBus]:
     tools = ToolSet()
     tools.register(CalculatorTool())
@@ -300,7 +300,7 @@ def test_loop_plain_text_single_step():
     assert len(loop.model.calls) == 1
 
 
-# ================= 8. AgentLoop 容错 =================
+# ================= 8. Agent 容错 =================
 def test_loop_model_error_retries_then_fails():
     loop, _ = _make_agent([RuntimeError("网络抖动"), RuntimeError("还是失败"), RuntimeError("彻底失败")])
     loop.config = replace(loop.config, model_retries=2, retry_backoff_seconds=0)
@@ -406,7 +406,7 @@ def test_gateway_new_command_shortcuts_loop(session_store):
     try:
         reply = gateway.ask(make_event("/new"), timeout=10)
         assert "已新开会话" in reply.text
-        assert len(gateway.agent.model.calls) == 0  # 斜杠命令不进 Loop
+        assert len(gateway.agent.model.calls) == 0  # 斜杠命令不进 Agent
     finally:
         gateway.stop()
 
@@ -442,7 +442,7 @@ def test_gateway_same_session_key_serialized(session_store):
 
 
 class _ScriptedModel:
-    """按文本回显的 Loop；gated 文本会卡住，直到测试放行。"""
+    """按文本回显的测试用模型；gated 文本会卡住，直到测试放行。"""
 
     name = "scripted"
 

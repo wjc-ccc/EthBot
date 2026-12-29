@@ -204,6 +204,6 @@ class ClaudeModel(BaseModel):
             timeout=self.config.timeout_seconds,
         )
         if resp.status_code != 200:
-            # 抛出让 Loop 的重试/兜底接管；错误信息截断防刷屏
+            # 抛出让 Agent 的重试/兜底接管；错误信息截断防刷屏
             raise RuntimeError(f"Anthropic 协议调用失败 {resp.status_code}: {resp.text[:self.config.error_detail_chars]}")
         return self._parse_response(resp.json())

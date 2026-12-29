@@ -34,7 +34,7 @@ MODEL_PROVIDER = os.getenv("MODEL_PROVIDER", "deepseek").strip().lower()
 MODEL = os.getenv("MODEL", "deepseek-v4-flash")
 
 # 上下文准入判官（jevmodel.org 的 System One）；没有 key 时跳过准入压缩
-# POST {base}/  body: {state, model, questions}  header: Authorization: Bearer <JEVMODEL_API_KEY>
+# POST {base}  body: {state, model, questions}  header: Authorization: Bearer <JEVMODEL_API_KEY>
 JEVMODEL_BASE_URL = "https://jevmodel.org/v1/systemone"
 JEV_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1/systemone"
 # 各端点上 Jev 的模型名不同；未知端点回退 jev-latest。

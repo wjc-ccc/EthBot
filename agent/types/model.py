@@ -14,7 +14,7 @@ class ToolCallRequest(PydanticModel):
 
 
 class ModelResponse(PydanticModel):
-    """Loop 唯一需要理解的模型返回：文本 + 若干工具调用。"""
+    """Agent 唯一需要理解的模型返回：文本 + 若干工具调用。"""
 
     text: str = Field(default_factory=str, description="模型输出的文本内容")
     tool_calls: list[ToolCallRequest] = Field(default_factory=list, description="本轮请求的工具调用列表")

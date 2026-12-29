@@ -1,4 +1,4 @@
-"""Perception 的内部分级模型与唯一对外结果。"""
+"""Perception 内部固定的上下文优先级（P0-P3）。"""
 from __future__ import annotations
 from enum import IntEnum
 
