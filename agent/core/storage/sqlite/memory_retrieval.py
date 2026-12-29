@@ -1104,8 +1104,11 @@ class MemoryRetriever:
                 msg_chrono = message_chronology_map(conn, scope.storage_key)
             ep_order_map = {ep.episode_id: idx for idx, ep in enumerate(episodes, 1)}
 
+            l1_pool_cap = max(intent.l1_pool_limit, 20) if requested else intent.l1_pool_limit
+            l0_pool_cap = max(intent.l0_pool_limit, 12) if requested else intent.l0_pool_limit
+
             pool: list[RerankCandidate] = []
-            for idx, (card, meta) in enumerate(l1_hybrid[: intent.l1_pool_limit], 1):
+            for idx, (card, meta) in enumerate(l1_hybrid[:l1_pool_cap], 1):
                 order, ts_ms, _ = card_chronological_key(card, msg_chrono)
                 tag = format_chronological_tag(order, ts_ms)
                 subj = card.payload.get("subject")
@@ -1123,7 +1126,7 @@ class MemoryRetriever:
                         base_score=float(meta["score"]),
                     )
                 )
-            for idx, row in enumerate(l0_stage6_preview[: intent.l0_pool_limit], 1):
+            for idx, row in enumerate(l0_stage6_preview[:l0_pool_cap], 1):
                 ep = row[0]
                 ep_seq = ep_order_map.get(ep.episode_id, 0)
                 tag = f"#{ep_seq}" if ep_seq else ""

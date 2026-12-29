@@ -393,3 +393,71 @@ def test_real_ethbot_harness_locomo_evidence_ir_metrics_and_report(tmp_path: Pat
     md = render_locomo_markdown(memory_run=mem, no_memory_run=nomem)
     assert "LoCoMo Memory Evaluation Report" in md
     assert "Ground-Truth Evidence Extracted" in md
+
+
+def test_personamem_heldout_v1_slice_disjoint_and_deterministic(tmp_path: Path):
+    from benchmarks.memory_eval.datasets import (
+        PERSONAMEM_HELDOUT_V1_CONTEXTS,
+        PERSONAMEM_STRATIFIED_V1_CONTEXTS,
+    )
+
+    primary_personas = {pid for pid, _ in PERSONAMEM_STRATIFIED_V1_CONTEXTS}
+    heldout_personas = {pid for pid, _ in PERSONAMEM_HELDOUT_V1_CONTEXTS}
+    assert len(PERSONAMEM_HELDOUT_V1_CONTEXTS) == 5
+    assert primary_personas.isdisjoint(heldout_personas)
+
+    q_csv = tmp_path / "questions_32k.csv"
+    c_jsonl = tmp_path / "shared_contexts_32k.jsonl"
+    p_id, cid = PERSONAMEM_HELDOUT_V1_CONTEXTS[0]
+    p_prim, cid_prim = PERSONAMEM_STRATIFIED_V1_CONTEXTS[0]
+
+    with q_csv.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(
+            fh,
+            fieldnames=[
+                "persona_id", "question_id", "question_type", "topic",
+                "context_length_in_tokens", "context_length_in_letters",
+                "distance_to_ref_in_blocks", "distance_to_ref_in_tokens",
+                "num_irrelevant_tokens", "distance_to_ref_proportion_in_context",
+                "user_question_or_message", "correct_answer", "all_options",
+                "shared_context_id", "end_index_in_shared_context",
+            ],
+        )
+        writer.writeheader()
+        for pid, c_id, qid, end_idx in (
+            (p_prim, cid_prim, "q-prim", "3"),
+            (p_id, cid, "q-held-late", "5"),
+            (p_id, cid, "q-held-early", "3"),
+        ):
+            writer.writerow({
+                "persona_id": pid, "question_id": qid, "question_type": "recall_user_shared_facts",
+                "topic": "hobby", "context_length_in_tokens": "100", "context_length_in_letters": "400",
+                "distance_to_ref_in_blocks": "1", "distance_to_ref_in_tokens": "30",
+                "num_irrelevant_tokens": "0", "distance_to_ref_proportion_in_context": "30%",
+                "user_question_or_message": "User: I went hiking yesterday.", "correct_answer": "(a)",
+                "all_options": repr(["(a) Trails", "(b) Swimming", "(c) Cooking", "(d) Generic"]),
+                "shared_context_id": c_id, "end_index_in_shared_context": end_idx,
+            })
+
+    msgs = [
+        {"role": "system", "content": "Bio preamble"},
+        {"role": "user", "content": "User: I enjoy hiking local trails."},
+        {"role": "assistant", "content": "Assistant: Sounds great!"},
+        {"role": "user", "content": "User: I bought new hiking boots."},
+        {"role": "assistant", "content": "Assistant: Nice boots!"},
+    ]
+    with c_jsonl.open("w", encoding="utf-8") as fh:
+        fh.write(json.dumps({cid: msgs}) + "\n")
+        fh.write(json.dumps({cid_prim: msgs}) + "\n")
+
+    bundles = load_personamem_slice(
+        "personamem_32k_heldout_v1",
+        questions_path=q_csv,
+        contexts_path=c_jsonl,
+        write_manifest=False,
+    )
+    assert len(bundles) == 1
+    assert bundles[0].persona_id == p_id
+    assert [q.question_id for q in bundles[0].questions] == ["q-held-early", "q-held-late"]
+    assert [q.end_index for q in bundles[0].questions] == [3, 5]
+

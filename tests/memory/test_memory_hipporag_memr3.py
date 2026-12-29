@@ -441,3 +441,112 @@ def test_stage6_recognition_memory_reranker_promotion_and_fallback(tmp_path):
     assert "RuntimeError" in (fb_s6["reranker_error"] or "")
     assert len(fb_l1) > 0 and len(fb_l0) > 0
 
+
+def test_memory_snapshot_personalization_principle_gating():
+    from agent.types.memory.snapshot import ExperienceEntry, MemorySnapshot
+
+    scope = IdentityScope(tenant_id="cli", user_id="u1")
+    empty_snap = MemorySnapshot(scope=scope, session_id="s1", built_at=0.0)
+    assert "Personalization Principle" not in empty_snap.render_manual()
+
+    digest_snap = MemorySnapshot(
+        scope=scope,
+        session_id="s1",
+        built_at=0.0,
+        digest="### 1. Core Profile\n- Enjoys indie cinema.",
+    )
+    manual_with_digest = digest_snap.render_manual()
+    assert "Personalization Principle" in manual_with_digest
+    assert "<memory-digest>" in manual_with_digest
+
+    pinned_snap = MemorySnapshot(
+        scope=scope,
+        session_id="s1",
+        built_at=0.0,
+        pinned_preferences=(
+            ExperienceEntry(
+                reference="card:c1",
+                match_reason="常驻全局偏好",
+                content="Prefers concise explanations.",
+                kind="stable_preference",
+                card_id="c1",
+                revision=1,
+            ),
+        ),
+    )
+    assert "Personalization Principle" in pinned_snap.render_manual()
+
+
+def test_entity_scoped_query_widens_stage6_recognition_pool(tmp_path):
+    from agent.core.memory.memory_reranker import MemoryRecognitionReranker
+    from agent.types.memory.retrieval import MemoryRetrievalConfig
+
+    storage = RuntimeStorage.open(
+        tmp_path / "entity_pool.db",
+        memory_schedule_config=MemoryScheduleConfig(automatic=False),
+    )
+    scope = IdentityScope(tenant_id="cli", user_id="u1")
+    with storage.db.write() as conn:
+        for i in range(1, 22):
+            put_user_memory(
+                conn,
+                _card(
+                    scope,
+                    card_id=f"c-mel-{i}",
+                    subject="Melanie",
+                    attribute=f"trip_{i}",
+                    content=f"Melanie enjoyed outdoor trip {i} with her family and kids.",
+                    keywords=("Melanie", "family", "outdoor"),
+                    source_msg=f"m-mel-{i}",
+                ),
+            )
+        for i in range(1, 22):
+            put_user_memory(
+                conn,
+                _card(
+                    scope,
+                    card_id=f"c-usr-{i}",
+                    subject="user",
+                    attribute=f"hobby_{i}",
+                    content=f"User enjoyed outdoor hobby {i} on weekends.",
+                    keywords=("outdoor", "hobby"),
+                    source_msg=f"m-usr-{i}",
+                ),
+            )
+
+    seen_l1_counts: list[int] = []
+
+    class _CountingRerankerModel:
+        def chat(self, messages, **kwargs):
+            prompt = messages[-1]["content"]
+            l1_slots = [ln for ln in prompt.splitlines() if ln.startswith("[C")]
+            seen_l1_counts.append(len(l1_slots))
+            return SimpleNamespace(text='{"selected": ["C1", "C2"]}')
+
+    retriever = MemoryRetriever(
+        storage.db,
+        memory_jobs=storage.memory_jobs,
+        config=MemoryRetrievalConfig(reranker_min_candidates=4),
+        reranker=MemoryRecognitionReranker(_CountingRerankerModel()),
+    )
+
+    # Named-entity scoped fact_recall widens Stage 6 L1 pool to 20
+    retriever.recall_hierarchical(
+        scope,
+        "Tell me about Melanie's outdoor family trips.",
+        limit=8,
+        episode_limit=6,
+        exclude_session_id="s-now",
+    )
+    # Unscoped user-self fact_recall keeps tight Stage 6 L1 pool of 14
+    retriever.recall_hierarchical(
+        scope,
+        "I enjoyed an outdoor hobby recently.",
+        limit=8,
+        episode_limit=6,
+        exclude_session_id="s-now",
+    )
+    assert seen_l1_counts == [20, 14]
+
+
+

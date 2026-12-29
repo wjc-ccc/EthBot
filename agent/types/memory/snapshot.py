@@ -112,6 +112,15 @@ class MemorySnapshot(BaseModel):
         if digest_section:
             sections.append(digest_section)
         prompt = "<memory-context>\n" + self.prompts.memory_context_note
+        if pinned or digest_section:
+            prompt += (
+                "\n[Personalization Principle: "
+                "(1) When the user shares a personal update or experience connected to remembered "
+                "facts or prior experiences, naturally reference that remembered personal context "
+                "rather than replying generically. "
+                "(2) When referencing preference evolution, stay concise and faithful to exact "
+                "initial-to-latest attitudes and reasons.]"
+            )
         if sections:
             prompt += "\n\n" + "\n\n".join(sections)
         return prompt + "\n</memory-context>"

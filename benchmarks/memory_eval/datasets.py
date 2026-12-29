@@ -44,6 +44,20 @@ PERSONAMEM_STRATIFIED_V1_CONTEXTS: tuple[tuple[str, str], ...] = (
     ("19", "4b3812acb9161991c5abf24d8f4005c6819ddca7b75883b8850ec4ccd1b7f353"),
 )
 
+# Exact 5 unseen all-7-type-covering personas strictly disjoint from PERSONAMEM_STRATIFIED_V1_CONTEXTS
+# ({4, 7, 9, 17, 19} vs {5, 10, 11, 12, 14}), yielding 95 questions total across all 7 question types:
+# track_full_preference_evolution=25, recall_user_shared_facts=20,
+# recalling_the_reasons_behind_previous_updates=19, suggest_new_ideas=15,
+# provide_preference_aligned_recommendations=7, generalizing_to_new_scenarios=6,
+# recalling_facts_mentioned_by_the_user=3.
+PERSONAMEM_HELDOUT_V1_CONTEXTS: tuple[tuple[str, str], ...] = (
+    ("5", "19032c09f22266d8977a072d72d169ee109508c4362e5bf5d9ac630dddb573c6"),
+    ("10", "7797915581c01170c2a46616041687c09d59240b417898659034cd31cdc8cebf"),
+    ("11", "7860e54f4cee5267176f112e951a7796b199e833227c43426272c210d2f1bf42"),
+    ("12", "d4a1f9dcaab3b0eb522c4a7e1521a05eed6b02ca443f0ee9331df07306511255"),
+    ("14", "ff31ea4f6e893e623d262de49b003f3a833571df525d7468689a4d6365f5f688"),
+)
+
 PERSONAMEM_QUICK_V1_CONTEXTS: tuple[tuple[str, str], ...] = PERSONAMEM_STRATIFIED_V1_CONTEXTS[:2]
 
 # LoCoMo official category mapping (verified against locomo10.json and paper Table 2).
@@ -226,6 +240,9 @@ def load_personamem_slice(
     if slice_id == "personamem_32k_stratified_v1":
         allowed_pairs = set(PERSONAMEM_STRATIFIED_V1_CONTEXTS)
         order_keys = {pair: idx for idx, pair in enumerate(PERSONAMEM_STRATIFIED_V1_CONTEXTS)}
+    elif slice_id == "personamem_32k_heldout_v1":
+        allowed_pairs = set(PERSONAMEM_HELDOUT_V1_CONTEXTS)
+        order_keys = {pair: idx for idx, pair in enumerate(PERSONAMEM_HELDOUT_V1_CONTEXTS)}
     elif slice_id == "personamem_32k_quick_v1":
         allowed_pairs = set(PERSONAMEM_QUICK_V1_CONTEXTS)
         order_keys = {pair: idx for idx, pair in enumerate(PERSONAMEM_QUICK_V1_CONTEXTS)}
@@ -235,7 +252,8 @@ def load_personamem_slice(
     else:
         raise ValueError(
             f"Unknown PersonaMem slice_id={slice_id!r}. "
-            "Supported: personamem_32k_stratified_v1, personamem_32k_quick_v1, personamem_32k_full"
+            "Supported: personamem_32k_stratified_v1, personamem_32k_heldout_v1, "
+            "personamem_32k_quick_v1, personamem_32k_full"
         )
 
     grouped: dict[tuple[str, str], list[PersonaMemQuestion]] = {}
