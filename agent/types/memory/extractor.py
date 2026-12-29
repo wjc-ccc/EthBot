@@ -20,7 +20,7 @@ class MemoryExtractionConfig:
     context_user_chars: int = 512
     background_turns: int = 2
     background_max_chars: int = 1200
-    related_card_limit: int = 8
+    related_card_limit: int = 12
     card_page_size: int = 100
     card_scan_limit: int = 400
 

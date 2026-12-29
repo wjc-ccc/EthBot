@@ -16,6 +16,9 @@ EventType = Literal[
     "turn_end",
     "turn_error",
     "outbound_reply",
+    "memory_extraction_completed",
+    "memory_card_deleted",
+    "memory_card_restored",
 ]
 
 

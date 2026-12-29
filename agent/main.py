@@ -95,6 +95,7 @@ def _run_http(runtime: AgentRuntime, *, port: int, enable_memory_debug: bool) ->
             memory=runtime.memory, request_contexts=runtime.agent.request_contexts,
         )
         print(f"[backend] HTTP API 已启动: http://127.0.0.1:{port}")
+        print(f"[ui] 问答与记忆卡片工作台: http://127.0.0.1:{port}/")
         print(f"[board] 任务看板库: {notes_store.path}")
         if AGENT_HTTP_TOKEN is None:
             print("[backend] 未配置 AGENT_HTTP_TOKEN：仅限本机访问，浏览器 Origin 白名单仍生效")

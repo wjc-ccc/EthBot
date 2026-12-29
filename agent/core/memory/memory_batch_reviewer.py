@@ -98,11 +98,20 @@ class MemoryBatchReviewer:
             )
             if not has_source_overlap(text, support, config=self.evidence_config):
                 codes.append("claim_without_source_overlap")
-            if any(
-                re.fullmatch(r"\d+(?:\.\d+)*", word)
+            unsupported_nums = [
+                word
                 for word in unsupported_anchors(text, support, config=self.evidence_config)
-            ):
-                codes.append("unsupported_numeric_claim")
+                if re.fullmatch(r"\d+(?:\.\d+)*", word)
+            ]
+            if unsupported_nums:
+                anchored_years = _turn_anchored_years(proposal, users, turns)
+                remaining_nums = [
+                    word
+                    for word in unsupported_nums
+                    if not _is_turn_anchored_calendar_number(word, text, anchored_years)
+                ]
+                if remaining_nums:
+                    codes.append("unsupported_numeric_claim")
             if proposal.kind.value in (
                 "profile",
                 "stable_preference",
@@ -129,3 +138,57 @@ class MemoryBatchReviewer:
             skipped=batch.skipped,
             model_calls=batch.model_calls,
         )
+
+
+_MIN_CALENDAR_TS_MS = 946_684_800_000  # 2000-01-01T00:00:00Z
+_MONTH_NAME_PATTERN = (
+    r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+)
+
+
+def _turn_anchored_years(proposal, users, turns) -> set[int]:
+    from datetime import datetime, timezone
+
+    msg_ids = {
+        ref.source_id for ref in proposal.source_refs if ref.source_type == "message"
+    }
+    timestamps: list[int] = []
+    for mid in msg_ids:
+        msg = users.get(mid)
+        if msg is not None and getattr(msg, "created_at", None):
+            timestamps.append(int(msg.created_at))
+    for turn in turns:
+        if turn.user_message_id in msg_ids and getattr(turn, "started_at", None):
+            timestamps.append(int(turn.started_at))
+    years: set[int] = set()
+    for ts in timestamps:
+        ms = ts * 1000 if 946_684_800 <= ts < _MIN_CALENDAR_TS_MS else ts
+        if ms >= _MIN_CALENDAR_TS_MS:
+            year = datetime.fromtimestamp(ms / 1000.0, timezone.utc).year
+            years.update((year - 1, year, year + 1))
+    return years
+
+
+def _is_turn_anchored_calendar_number(word: str, text: str, anchored_years: set[int]) -> bool:
+    if not anchored_years or "." in word:
+        return False
+    try:
+        value = int(word)
+    except ValueError:
+        return False
+    if value in anchored_years:
+        return True
+    if not 1 <= value <= 31:
+        return False
+    escaped = re.escape(word)
+    date_patterns = (
+        rf"\b{escaped}(?:st|nd|rd|th)?\s+{_MONTH_NAME_PATTERN}\b",
+        rf"\b{_MONTH_NAME_PATTERN}\s+{escaped}(?:st|nd|rd|th)?\b",
+        rf"\b(?:19|20)\d{{2}}[-/]{escaped}(?:[-/]\d{{1,2}})?\b",
+        rf"\b(?:19|20)\d{{2}}[-/]\d{{1,2}}[-/]{escaped}\b",
+        rf"(?:19|20)\d{{2}}年\s*{escaped}月",
+        rf"\d{{1,2}}月\s*{escaped}[日号]",
+    )
+    return any(re.search(pattern, text, re.IGNORECASE) for pattern in date_patterns)
+

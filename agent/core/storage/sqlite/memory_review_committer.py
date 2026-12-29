@@ -224,3 +224,4 @@ class SqliteMemoryReviewCommitter:
                 "rejected": rejected, "skipped": len(result.skipped),
             }
             finish_memory_job(conn, job, summary, now)
+            return summary

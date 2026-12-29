@@ -18,11 +18,13 @@ class MemoryReviewWorker:
         maintenance=(),
         clock=time.time,
         review_config=None,
+        on_extract_committed=None,
     ):
         self._storage, self._reviewer, self._committer = storage, reviewer, committer
         self._maintenance = tuple(maintenance)
         self._clock = clock
         self._review = review_config or MemoryReviewConfig()
+        self._on_extract_committed = on_extract_committed
         self._wakeup = threading.Event()
         self._running = False
         self._thread = None
@@ -75,6 +77,7 @@ class MemoryReviewWorker:
             thread = threading.Thread(target=renew, daemon=True)
             thread.start()
             result = None
+            summary = None
             committed = False
             job_session_id = job.input.get("session_id")
             try:
@@ -112,7 +115,7 @@ class MemoryReviewWorker:
                 else:
                     with recorder.activate():
                         result = self._reviewer.review_batch(turns, sessions)
-                    self._committer.commit(job, result, now=int(self._clock() * 1000))
+                    summary = self._committer.commit(job, result, now=int(self._clock() * 1000))
                     committed = True
             except Exception as exc:
                 try:
@@ -131,6 +134,11 @@ class MemoryReviewWorker:
                 stop.set()
                 thread.join()
             if committed:
+                if summary is not None and self._on_extract_committed is not None:
+                    try:
+                        self._on_extract_committed(job, summary)
+                    except Exception:
+                        logger.exception("提取完成回调通知失败，不影响已提交任务")
                 try:
                     self._storage.review_scheduler.flush_backlog(
                         scope_key=job.scope_key, session_id=job_session_id

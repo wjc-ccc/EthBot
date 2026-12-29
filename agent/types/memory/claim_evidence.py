@@ -20,12 +20,21 @@ class MemoryEvidenceConfig(PolicyConfig):
     positive_outcome: re.Pattern[str] = re.compile(r"成功|通过|\b(?:success(?:ful|fully)?|passed|succeeded)\b", re.I)
     negative_outcome: re.Pattern[str] = re.compile(r"失败|报错|\b(?:failed|failure|error)\b", re.I)
     explicit_openings: dict[str, tuple[str, ...]] = {
-        "profile": ("我叫", "我是", "我的名字", "我会", "我擅长"),
-        "stable_preference": ("以后", "请用", "我喜欢", "我偏好", "我习惯", "不要", "改成"),
-        "ongoing_fact": ("我正在", "我目前", "我的项目", "我在做", "我们正在"),
+        "profile": ("我叫", "我是", "我的名字", "我会", "我擅长", "i am", "i'm", "my name", "i work", "i live", "i have", "i've"),
+        "stable_preference": ("以后", "请用", "我喜欢", "我偏好", "我习惯", "不要", "改成", "i like", "i love", "i prefer", "i enjoy", "i usually", "please use", "don't", "i stopped", "i no longer", "i switched", "actually"),
+        "ongoing_fact": ("我正在", "我目前", "我的项目", "我在做", "我们正在", "i'm currently", "i recently", "recently", "lately", "we are", "i started", "i decided", "i discontinued", "i stepped back"),
     }
-    explicit_requests: tuple[str, ...] = ("记住", "更正", "纠正", "我改主意", "改成", "改为", "以后",
-                          "不要再", "忘掉", "忘记", "删除", "删掉", "我使用")
+    explicit_requests: tuple[str, ...] = (
+        "记住", "更正", "纠正", "我改主意", "改成", "改为", "以后",
+        "不要再", "忘掉", "忘记", "删除", "删掉", "我使用",
+        "actually", "instead", "switched to", "changed to", "changed my",
+        "no longer", "stopped", "discontinued", "stepped back", "decided to",
+        "i prefer", "i like", "i love", "i enjoy", "i hate", "i dislike",
+        "i don't like", "i'm now", "i am now", "from now on", "remember",
+        "correction", "moved to", "started", "quit", "gave up",
+        "recently", "my new", "i've been", "i have been", "i've decided",
+        "anymore", "burnout", "lost interest", "shifted to", "moved away from",
+    )
     generic_outcomes: frozenset[str] = frozenset(("success", "succeeded", "completed", "done", "ok", "true", "成功", "完成", "执行成功", "工具执行成功"))
     attribution_exclusion_pattern: str = '(?:不能|不要)(?:把.{0,16})?(?:当(?:作|成)?|算(?:作|成)?|视为).{0,8}我(?:的|本人)|(?:这|那|它|他|她|并|不).{0,6}不是我的(?:职业|偏好|口味|身份)'
     personal_statement_pattern: str = '我(?:本人)?(?:叫|是|喜欢|偏好|习惯|擅长|不喜欢|不爱|讨厌)'

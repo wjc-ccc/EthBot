@@ -20,17 +20,18 @@ logger = logging.getLogger(__name__)
 
 
 class Memory:
-    def __init__(self, storage, model_registry, *, root: Path, project_root: Path):
+    def __init__(self, storage, model_registry, *, root: Path, project_root: Path, event_bus=None):
         from .edit import MemoryEditor
         from .tools import MemorySearchTool, MemoryReadTool, MemoryEditTool
 
         self._storage = storage
+        self._event_bus = event_bus
         experience_config = MemoryExperienceConfig()
         root = Path(root)
         root.mkdir(parents=True, exist_ok=True)
 
         # 对话开始时读记忆，模型需要更多内容时再通过工具查询或编辑。
-        self._setup_context(root, Path(project_root), experience_config)
+        self._setup_context(root, Path(project_root), experience_config, model_registry=model_registry)
         self._editor = MemoryEditor(storage.memory, self._documents)
         self._tools = (MemorySearchTool(self), MemoryReadTool(self), MemoryEditTool(self))
 
@@ -41,7 +42,14 @@ class Memory:
         self._worker = self._build_worker(model_registry, experience_config)
         storage.sessions.attach_memory_committer(self)
 
-    def _setup_context(self, root: Path, project_root: Path, experience_config: MemoryExperienceConfig):
+    def _setup_context(
+        self,
+        root: Path,
+        project_root: Path,
+        experience_config: MemoryExperienceConfig,
+        *,
+        model_registry=None,
+    ):
         """自动召回和手动查询使用同一套文档与检索范围。"""
         storage = self._storage
         context_cfg = MemoryContextConfig()
@@ -61,11 +69,26 @@ class Memory:
             )
         except MemoryEmbeddingError as exc:
             logger.warning("在线查询向量服务配置不可用，已降级纯 BM25：%s", exc)
+        reranker = None
+        if retrieval_cfg.reranker_enabled and model_registry is not None:
+            try:
+                rerank_model = model_registry.get()
+            except Exception:
+                rerank_model = None
+            if rerank_model is not None:
+                from .memory_reranker import MemoryRecognitionReranker
+
+                reranker = MemoryRecognitionReranker(
+                    rerank_model,
+                    max_candidates=retrieval_cfg.reranker_max_candidates,
+                    max_selected=retrieval_cfg.reranker_max_selected,
+                    max_tokens=retrieval_cfg.reranker_max_tokens,
+                )
         self._retriever = MemoryRetriever(
             storage.db, document_root=root, documents=self._documents,
             allowed_document_paths=(*policy_paths, *project_books),
             experience_config=experience_config, config=retrieval_cfg, context_config=context_cfg,
-            memory_jobs=storage.memory_jobs, embedding=query_embedding,
+            memory_jobs=storage.memory_jobs, embedding=query_embedding, reranker=reranker,
         )
         self._context = MemoryContextLoader(
             root=root, document_registry=storage.documents, documents=self._documents,
@@ -81,6 +104,7 @@ class Memory:
             memory_model = None
         review = MemoryReviewConfig()
         maintenance = []
+        embedding = None
         if experience_config.enabled:
             from agent.core.provider import build_experience_judge
             from .memory_reflection import MemoryReflection
@@ -89,7 +113,6 @@ class Memory:
             if memory_model is not None:
                 storage.memory_jobs.activate_model(experience_model_key(memory_model))
             judge = build_experience_judge(experience_config)
-            embedding = None
             try:
                 embedding = build_embedding_from_env(config=experience_config)
             except MemoryEmbeddingError as exc:
@@ -98,12 +121,86 @@ class Memory:
                 maintenance.append(MemoryReflection(storage, judge, experience_config, review_config=review))
             if embedding is not None:
                 maintenance.append(MemoryEmbeddingWorker(storage, embedding=embedding, config=experience_config))
+        if memory_model is not None:
+            from .memory_consolidator import MemoryDigestConsolidator
+            maintenance.append(MemoryDigestConsolidator(storage, memory_model))
 
-        extractor = MemoryExtractor(memory_model, storage.memory)
+        extractor = MemoryExtractor(memory_model, storage.memory, embedding=embedding)
         reviewer = MemoryBatchReviewer(extractor, validator=MemoryValidator())
         return MemoryReviewWorker(
-            storage, reviewer, storage.review_committer, maintenance=maintenance, review_config=review,
+            storage,
+            reviewer,
+            storage.review_committer,
+            maintenance=maintenance,
+            review_config=review,
+            on_extract_committed=self._publish_extract_completed,
         )
+
+    def _publish_extract_completed(self, job, summary: dict) -> None:
+        if self._event_bus is None:
+            return
+        from agent.types.events import LoopEvent
+
+        turn_ids = list(job.input.get("turn_ids") or [])
+        card_ids = list(summary.get("card_ids") or [])
+        self._event_bus.publish(
+            LoopEvent(
+                type="memory_extraction_completed",
+                turn_id=str(turn_ids[-1]) if turn_ids else "",
+                session_id=str(job.input.get("session_id") or ""),
+                data={
+                    "job_id": job.job_id,
+                    "scope_key": job.scope_key,
+                    "turn_ids": turn_ids,
+                    "card_ids": card_ids,
+                    "card_count": len(card_ids),
+                    "replaced_count": len(summary.get("replaced") or []),
+                    "rejected_count": len(summary.get("rejected") or []),
+                    "skipped_count": int(summary.get("skipped") or 0),
+                },
+            )
+        )
+
+    def notify_worker(self) -> None:
+        """唤醒后台记忆工作线程（如删卡后尽快重建 L2 摘要或处理新任务）。"""
+        self._worker.notify()
+
+    def trigger_extract(self, scope, *, session_id: str | None = None) -> dict:
+        """手动冲刷当前作用域或指定会话的待提取轮次，并唤醒后台提取线程。"""
+        with self._storage.db.write() as conn:
+            if session_id:
+                pending_before = conn.execute(
+                    "SELECT COUNT(*) FROM turns t JOIN sessions s USING(session_id) "
+                    "WHERE s.scope_key=? AND t.session_id=? AND t.memory_pending=1",
+                    (scope.storage_key, session_id),
+                ).fetchone()[0]
+                job = self._storage.review_scheduler.flush_session(
+                    conn,
+                    scope.storage_key,
+                    session_id,
+                    trigger_type="manual",
+                    allow_in_flight=True,
+                    require_threshold=False,
+                    max_turns=self._storage.review_scheduler.config.batch_turns,
+                    drain_all=True,
+                )
+            else:
+                pending_before = conn.execute(
+                    "SELECT COUNT(*) FROM turns t JOIN sessions s USING(session_id) "
+                    "WHERE s.scope_key=? AND t.memory_pending=1",
+                    (scope.storage_key,),
+                ).fetchone()[0]
+                job = self._storage.review_scheduler.flush_scope(
+                    conn,
+                    scope.storage_key,
+                    trigger_type="manual",
+                )
+        self._worker.notify()
+        return {
+            "enqueued": job is not None,
+            "job_id": job.job_id if job is not None else None,
+            "pending_turns_before": int(pending_before),
+        }
 
     def freeze(self, scope, *, session_id, query="", persist=True):
         return self._context.freeze(scope, session_id=session_id, query=query, persist=persist)

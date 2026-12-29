@@ -301,3 +301,30 @@ CREATE INDEX IF NOT EXISTS idx_job_reflection ON memory_jobs(
     json_extract(input_json, '$.card_id'), json_extract(input_json, '$.card_revision'),
     json_extract(input_json, '$.model_key')
 ) WHERE job_type='reflection';
+
+CREATE TABLE IF NOT EXISTS memory_episodes (
+    episode_id TEXT PRIMARY KEY,
+    scope_key TEXT NOT NULL,
+    session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    turn_id TEXT NOT NULL UNIQUE REFERENCES turns(turn_id),
+    user_message_id TEXT NOT NULL,
+    source_message_ids_json TEXT NOT NULL CHECK(json_valid(source_message_ids_json)),
+    occurred_at INTEGER NOT NULL,
+    search_text TEXT NOT NULL,
+    display_text TEXT NOT NULL,
+    embedding_json TEXT CHECK(embedding_json IS NULL OR json_valid(embedding_json)),
+    updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_episodes_scope ON memory_episodes(scope_key, occurred_at DESC);
+
+CREATE TABLE IF NOT EXISTS memory_digests (
+    scope_key TEXT PRIMARY KEY,
+    content TEXT NOT NULL,
+    source_card_count INTEGER NOT NULL DEFAULT 0,
+    source_fingerprint TEXT NOT NULL DEFAULT '',
+    revision INTEGER NOT NULL DEFAULT 1,
+    updated_at INTEGER NOT NULL
+);
+
+

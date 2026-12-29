@@ -38,6 +38,9 @@ class MemoryTurnCommitter:
                 first_iteration=context["first_iteration"], after_seq=context["after_seq"])
         if self.scheduler is not None:
             self.scheduler.record_turn(conn, scope.storage_key, session.session_id, status=turn.status)
+        if turn.status == "completed":
+            from agent.core.storage.sqlite.memory_episodes import upsert_episode
+            upsert_episode(conn, session, turn, scope=scope)
         if turn.memory_run is not None:
             run = turn.memory_run.model_copy(update={"steps": (*turn.memory_run.steps, *changes)})
             put_run(conn, run, turn_ids=(turn.turn_id,), source_refs=("turn:" + turn.turn_id,))
