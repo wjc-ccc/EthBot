@@ -9,7 +9,7 @@ from agent.types.conversation import ContentPart
 #**** Channel ****
 class SessionSource(BaseModel):
     """消息从哪来、回哪去。"""
-    channel: str = Field(default="cli", description="cli / wechat / feishu / api ...")
+    channel: str = Field(default="cli", description="cli / frontier / feishu / qq / wechat ...")
     chat_id: str = Field(default="local")
     chat_type: Literal["dm", "group", "thread"] = "dm"
     user_id: str | None = None

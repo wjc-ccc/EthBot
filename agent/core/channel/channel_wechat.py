@@ -7,7 +7,7 @@ WechatChannel — 个人微信适配器（Hermes weixin.py 的精简移植，腾
     鉴权：Authorization Bearer {token} + AuthorizationType: ilink_bot_token
 
 配置（registry.py 解析 env 后注入）：
-    token                必需（env: WEIXIN_TOKEN），可运行 scripts/wechat_qr_login.py 扫码获取
+    token                必需（env: WEIXIN_TOKEN），经 iLink 平台 QR 登录获取
     account_id           可选（env: WEIXIN_ACCOUNT_ID），协议请求不使用，仅用于日志标识
     base_url             默认 https://ilinkai.weixin.qq.com
 
