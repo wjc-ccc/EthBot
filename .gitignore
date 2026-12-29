@@ -44,8 +44,7 @@ Thumbs.db
 /interview_prep/
 *.pdf
 
-# Local-only frontend, deployment, experiments & offline eval (not tracked in repo)
-/frontier/
+# Local-only deployment, experiments & offline eval (not tracked in repo)
 /deploy/
 /frontend/
 /scripts/
